@@ -2,7 +2,7 @@
 
     mic ─▶ larmor_audio (Apple VoiceProcessingIO: echo-cancelled) ─▶ Silero VAD
         ─▶ Smart Turn (are they done?) ─▶ local Parakeet ─▶ ~/.larmor/turns.jsonl
-    speak ─▶ POST /say ─▶ TTS renders each sentence ─▶ larmor_audio stdin ─▶ speaker
+    speak ─▶ POST /say ─▶ TTS streams each sentence ─▶ larmor_audio stdin ─▶ speaker
 
 Why the ear plays the voice too: Apple's echo canceller can only subtract audio it
 is handed as the far-end reference. When the agent's voice goes out through the
@@ -90,7 +90,8 @@ REWIND_S = 0.30                   # resume a little before the pause point
 BACKCHANNEL = {"mm", "mmm", "hmm", "mhm", "mm-hmm", "mmhmm", "uh-huh", "uh", "um", "yeah", "yes",
                "yep", "ok", "okay", "right", "sure", "cool", "nice", "got it", "i see", "sorry",
                "ah", "oh", "huh", "hm", "aha", "great", "alright", "all right"}
-LEAD_S = 0.20                     # how far ahead of the speaker we feed playback
+LEAD_S = float(os.getenv("LARMOR_LEAD_S", "0.50"))  # how far ahead of the speaker we feed playback
+STREAM = os.getenv("LARMOR_TTS_STREAM", "1") != "0"   # 0: wait for whole sentences, as before
 
 PARENT = int(os.getenv("LARMOR_PARENT_PID", "0"))
 SENT = re.compile(r"(?<=[.!?…])\s+")
@@ -208,9 +209,23 @@ def is_backchannel(text: str) -> bool:
     return not t or t in BACKCHANNEL or all(w in BACKCHANNEL for w in t.split())
 
 
+class Line:
+    """One sentence's audio at the speaker rate. The render loop appends to it as the
+    engine streams pieces; the play loop reads it while it grows."""
+
+    def __init__(self, gen: int, text: str):
+        self.gen, self.text = gen, text
+        self.pcm = np.zeros(0, dtype=np.int16)
+        self.done = False
+
+    def add(self, y: np.ndarray):
+        if len(y):
+            self.pcm = np.concatenate([self.pcm, (np.clip(y, -1, 1) * 32767).astype(np.int16)])
+
+
 class Mouth:
-    """Renders sentences with the engine and feeds them to the speaker,
-    one sentence ahead, paced to real time so a flush loses almost nothing."""
+    """Renders sentences with the engine and feeds them to the speaker as the audio
+    streams in, one sentence ahead, paced to real time so a flush loses almost nothing."""
 
     def __init__(self, audio: Audio):
         self.audio = audio
@@ -220,18 +235,24 @@ class Mouth:
         self.play_until = 0.0           # wall time our queued audio finishes playing
         self.cur_text = ""
         self.paused = False
+        self.playing = False            # inside a line, even while waiting on its next piece
+        self.stream = STREAM
         self.rewind_s = 0.0             # audio to replay on resume (flushed + a little more)
+        # The last HIST_S of audio handed to the speaker, across sentences, so a resume can
+        # replay what the flush dropped even when that was the end of the previous sentence.
+        self.hist = np.zeros(0, dtype=np.int16)
+        self.hist_gen = 0
         threading.Thread(target=self._render_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
 
     @property
     def speaking(self) -> bool:
-        return (self.paused or time.time() < self.play_until
+        return (self.paused or self.playing or time.time() < self.play_until or self.rewind_s > 0
                 or not self.lines.empty() or not self.rendered.empty())
 
     def pause(self):
         """Silence now, keep our place. The ring held up to LEAD_S of unplayed audio;
-        the play loop rewinds by that much plus REWIND_S when it resumes."""
+        the play loop replays that much plus REWIND_S when it resumes."""
         if self.paused:
             return
         self.paused = True
@@ -241,6 +262,18 @@ class Mouth:
 
     def resume(self):
         self.paused = False
+        if self.rewind_s and not self.playing:
+            self._nudge()
+
+    def _nudge(self):
+        """The last sentence was all handed over before the pause: wake the idle play loop
+        with an empty line so it replays the tail (a no-op if a real line beats it)."""
+        nudge = Line(self.gen, self.cur_text)
+        nudge.done = True
+        try:
+            self.rendered.put_nowait(nudge)
+        except queue.Full:
+            pass                        # a line is waiting; it replays the tail first
 
     def say(self, text: str):
         for s in SENT.split(text.strip()):
@@ -251,6 +284,8 @@ class Mouth:
         was = self.speaking
         self.gen += 1
         self.paused = False
+        self.rewind_s = 0.0
+        self.hist = np.zeros(0, dtype=np.int16)
         for q in (self.lines, self.rendered):
             while True:
                 try:
@@ -278,44 +313,105 @@ class Mouth:
             log("tts failed:", e)
             return None
 
+    def _render_stream(self, line: Line) -> bool:
+        """Stream one line from the engine into `line`, handing it to the play loop at
+        the first piece. False if nothing was handed over (the caller may fall back)."""
+        queued = False
+        try:
+            with requests.post(f"{ENGINE}/speak_stream", json={"text": line.text},
+                               stream=True, timeout=(2, 60)) as r:
+                if r.status_code == 404:
+                    log("engine has no /speak_stream; rendering whole sentences")
+                    self.stream = False
+                    return False
+                r.raise_for_status()
+                sr = int(r.headers.get("X-Sample-Rate") or 24000)
+                rs = soxr.ResampleStream(sr, self.audio.ref_rate, 1, dtype="float32")
+                odd = b""
+                for b in r.iter_content(chunk_size=None):
+                    if line.gen != self.gen:
+                        return queued         # stopped: hang up, the engine cancels
+                    b = odd + b
+                    b, odd = b[:len(b) - len(b) % 2], b[len(b) - len(b) % 2:]
+                    if not b:
+                        continue
+                    line.add(rs.resample_chunk(np.frombuffer(b, dtype="<i2").astype(np.float32) / 32768.0))
+                    if not queued and len(line.pcm):
+                        self.rendered.put(line)
+                        queued = True
+                line.add(rs.resample_chunk(np.zeros(0, dtype=np.float32), last=True))
+                log(f"tts first audio {r.headers.get('X-First-Audio', '?')}s: {line.text[:40]!r}")
+        except Exception as e:
+            log("tts stream failed:", e)
+        finally:
+            line.done = True
+        return queued
+
     def _render_loop(self):
         while True:
             gen, text = self.lines.get()
             if gen != self.gen:
                 continue
+            line = Line(gen, text)
+            if self.stream and (self._render_stream(line) or line.gen != self.gen):
+                continue
             pcm = self._render(text)
             if pcm is not None and gen == self.gen:
-                self.rendered.put((gen, text, pcm))
+                line.pcm, line.done = pcm, True
+                self.rendered.put(line)
+
+    def _take_rewind(self, rate: int) -> np.ndarray:
+        """The audio to replay after a pause: the tail of what we handed the speaker."""
+        k = min(int(self.rewind_s * rate), len(self.hist))
+        self.rewind_s = 0.0
+        back, self.hist = self.hist[len(self.hist) - k:], self.hist[:len(self.hist) - k]
+        return back
 
     def _play_loop(self):
-        rate = None
         while True:
-            gen, text, pcm = self.rendered.get()
+            line = self.rendered.get()
+            gen = line.gen
             if gen != self.gen:
                 continue
             rate = self.audio.ref_rate
-            self.cur_text = text
+            self.cur_text = line.text
             step = int(rate * 0.02)                       # 20 ms writes
+            hist_n = int(rate * (LEAD_S + REWIND_S + 0.25))
+            if self.hist_gen != gen:                      # nothing from before a stop gets replayed
+                self.hist, self.hist_gen = np.zeros(0, dtype=np.int16), gen
             i = 0
+            replay = np.zeros(0, dtype=np.int16)          # rewound audio, played before line.pcm[i:]
             if self.play_until < time.time():
                 self.play_until = time.time()
-            while i < len(pcm) and gen == self.gen:
+            self.playing = True
+            while gen == self.gen and (len(replay) or self.rewind_s or i < len(line.pcm) or not line.done):
                 if self.paused:
-                    if self.rewind_s:
-                        i = max(0, i - int(self.rewind_s * rate))
-                        self.rewind_s = 0.0
                     time.sleep(0.01)
                     if self.play_until < time.time():
+                        self.play_until = time.time()
+                    continue
+                if self.rewind_s:
+                    replay = np.concatenate([self._take_rewind(rate), replay])
+                if not len(replay) and i >= len(line.pcm):  # streaming: next piece not here yet
+                    time.sleep(0.005)
+                    if self.play_until < time.time():     # speaker ran dry; pace from now
                         self.play_until = time.time()
                     continue
                 ahead = self.play_until - time.time()
                 if ahead > LEAD_S:
                     time.sleep(ahead - LEAD_S)
                     continue
-                chunk = pcm[i:i + step]
+                if len(replay):
+                    chunk, replay = replay[:step], replay[step:]
+                else:
+                    chunk = line.pcm[i:i + step]
+                    i += len(chunk)
                 self.audio.play(chunk.tobytes())
                 self.play_until += len(chunk) / rate
-                i += step
+                self.hist = np.concatenate([self.hist, chunk])[-hist_n:]
+            self.playing = False
+            if self.rewind_s and not self.paused and gen == self.gen:
+                self._nudge()                             # a resume raced our exit
 
 
 class Control(BaseHTTPRequestHandler):

@@ -10,7 +10,9 @@ within seconds, as added context on that tool's result.
 Delivered turns are marked in ~/.larmor/delivered_until so listen() never
 returns them a second time. Only the session that owns voice mode gets them, and
 Larmor's own tools are skipped: after speak/listen the agent is already in the
-conversation.
+conversation. Subagents share their parent's session_id, so tool calls made inside
+one (Claude Code sets agent_id) are skipped too and the turns wait for the main
+thread.
 
 Any exception => exit 0 with no output. Never blocks anything.
 """
@@ -36,6 +38,8 @@ def _float(path: str) -> float:
 def main() -> int:
     payload = json.loads(sys.stdin.read() or "{}")
     if str(payload.get("tool_name", "")).startswith("mcp__larmor__"):
+        return 0
+    if payload.get("agent_id"):       # subagent tool call: leave the turns for the main thread
         return 0
     s = json.loads(open(SESSION).read())
     if not s.get("on") or not s.get("session_id") or payload.get("session_id") != s["session_id"]:

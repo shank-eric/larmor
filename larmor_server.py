@@ -379,9 +379,24 @@ def start_voice() -> str:
     return "voice mode ON — end every turn with listen(); call end_voice() to exit"
 
 
+def _wait_quiet(max_s: float) -> None:
+    """Let the ear finish what it's saying (speak() returns before the audio plays),
+    so stopping it doesn't cut off the last line. Gives up after max_s."""
+    end = time.time() + max_s
+    while _ear_alive() and time.time() < end:
+        try:
+            r = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1)
+            if not r.json().get("speaking"):
+                return
+        except Exception:  # noqa: BLE001
+            return
+        time.sleep(0.1)
+
+
 @mcp.tool()
 def end_voice() -> str:
     """Leave voice mode. Call when the user says stop / that's all / exit voice."""
+    _wait_quiet(10)
     SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
     _stop_ear()
     _calls["off_why"] = None

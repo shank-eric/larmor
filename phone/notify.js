@@ -37,13 +37,27 @@
         ctx.send(C.C_PUSH_SUB, { subscription: sub.toJSON() });
       }
 
+      function sameKey(sub, key) {
+        var current = sub.options && sub.options.applicationServerKey;
+        if (!current) { return false; }
+        var a = new Uint8Array(current);
+        if (a.length !== key.length) { return false; }
+        for (var i = 0; i < a.length; i++) {
+          if (a[i] !== key[i]) { return false; }
+        }
+        return true;
+      }
+
+      // A subscription made with another key (an older bridge, or the spike on the same
+      // origin) can't receive this bridge's pushes, so replace it.
       function subscribe(reg) {
-        return reg.pushManager.getSubscription().then(function (sub) {
-          if (sub) { return sub; }
-          return fetch("/vapid").then(function (r) { return r.json(); }).then(function (v) {
-            return reg.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: keyBytes(v.key)
+        return fetch("/vapid").then(function (r) { return r.json(); }).then(function (v) {
+          var key = keyBytes(v.key);
+          return reg.pushManager.getSubscription().then(function (sub) {
+            if (sub && sameKey(sub, key)) { return sub; }
+            var cleared = sub ? sub.unsubscribe() : Promise.resolve(true);
+            return cleared.then(function () {
+              return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
             });
           });
         });

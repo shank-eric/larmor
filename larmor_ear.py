@@ -52,6 +52,7 @@ import onnxruntime as ort
 import requests
 import soxr
 
+import phone_contracts
 import phone_contracts as pc
 from smart_turn import SmartTurn
 
@@ -1083,8 +1084,8 @@ def main():
     except Exception:
         pass
     audio = Audio()
-    cfg = pc.load_config(BASE)
-    phone = PhoneSink(f"ws://{pc.SINK_HOST}:{int(cfg['sink_port'])}{pc.SINK_PATH}")
+    cfg = phone_contracts.load_config(BASE)
+    phone = PhoneSink(f"ws://{phone_contracts.SINK_HOST}:{int(cfg['sink_port'])}{phone_contracts.SINK_PATH}")
     router = Router(audio, phone, BASE)
     phone.on_activity = router.phone_activity
     if not mac_audio_released(router):

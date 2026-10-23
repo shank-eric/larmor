@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -23,6 +24,8 @@ from pathlib import Path
 
 import requests
 from mcp.server import MCPServer
+
+import phone_contracts as pc
 
 HOME = Path(os.path.expanduser("~/.larmor"))
 HOME.mkdir(exist_ok=True)
@@ -46,6 +49,12 @@ LOADING_NOTE = ("voice loading: the speech models are reloading after a long pau
 # Pause stops the ear's audio helper so the mic is free for other apps; resume reopens it.
 MIC_LOADING_NOTE = ("voice loading: the microphone is reopening after a pause (a second or two). "
                     "{what} Try again in a moment.")
+# Away mode (~/.larmor/away): the user stepped away with their phone, so every line goes there.
+AWAY_SENT_NOTE = "away: sent to phone"
+AWAY_NOT_CONNECTED_NOTE = ("away: phone not connected, saved and notified. Not spoken. "
+                           "Keep working; they'll see it on the phone page.")
+AWAY_UNPAIRED_NOTE = ("not switched: the user's phone isn't paired yet, so voice stays on the Mac. "
+                      "Tell them to pair it from the menu bar.")
 EAR_SCRIPT = str(Path(__file__).resolve().parent / "larmor_ear.py")
 ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")
 
@@ -295,7 +304,7 @@ def _ear_audio_up(max_s: float) -> bool:
             st = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1).json()
         except Exception:  # noqa: BLE001
             return True                          # let the real call report what's wrong
-        if st.get("audio", "up") == "up":
+        if st.get("audio", "up") in ("up", "away"):   # away: the Mac audio is closed on purpose
             return True
         if _paused() or time.time() >= end:
             return False
@@ -353,26 +362,49 @@ def speak(text: str) -> str:
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         return "voice mode is off: call start_voice() first"
     with _call():
-        msg_id = _record_spoken(text, "queued")
+        msg_id = _new_msg_id()
         _notify_event("speak", msg_id=msg_id)
         if _paused():
+            _record_spoken(text, pc.ST_NOT_SPOKEN_PAUSED, msg_id)
             return PAUSED_NOTE + _heard_while_working()
         if _loading():
+            _record_spoken(text, pc.ST_NOT_SPOKEN_LOADING, msg_id)
             return LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
         if not _ear_audio_up(3):
             if _paused():
+                _record_spoken(text, pc.ST_NOT_SPOKEN_PAUSED, msg_id)
                 return PAUSED_NOTE + _heard_while_working()
+            _record_spoken(text, pc.ST_NOT_SPOKEN_LOADING, msg_id)
             return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
-        return _speak(text)
+        return _speak(text, msg_id)
+
+
+_spoken_meta: dict[str, dict] = {}      # msg id -> {wall, session_id, project}, kept per message
+
+
+def _new_msg_id() -> str:
+    return "m%x%s" % (int(time.time() * 1000), secrets.token_hex(3))
 
 
 def _record_spoken(text: str, status: str, msg_id: str | None = None) -> str | None:
-    """Agent B fills this in. Append {id, wall, text, session_id, project, status, audio,
-    rate, complete} to ~/.larmor/spoken.jsonl (shape in phone_contracts.py) and return the
-    message id, to pass on to the ear's /say. Called once per speak() with "queued"; B moves
-    it to the paused, loading and away branches with their own status. Must never raise
-    into speak(). Does nothing until then."""
-    return None
+    """Append {id, wall, text, session_id, project, status, audio, rate, complete} to
+    ~/.larmor/spoken.jsonl (shape in phone_contracts.py) and return the message id. Every
+    line for one id keeps the first line's wall time, so a later status doesn't make an
+    older message look newest. The ear appends spoken or cut_off once it has played.
+    Never raises into speak()."""
+    try:
+        msg_id = msg_id or _new_msg_id()
+        meta = _spoken_meta.get(msg_id)
+        if meta is None:
+            s = _read_session()
+            meta = _spoken_meta[msg_id] = {"wall": time.time(), "session_id": s.get("session_id"),
+                                           "project": s.get("project") or Path.cwd().name}
+            for old in list(_spoken_meta)[:-50]:
+                del _spoken_meta[old]
+        pc.append_jsonl(pc.spoken_log_path(HOME), pc.spoken_record(msg_id, text, status, **meta))
+    except Exception:  # noqa: BLE001
+        pass
+    return msg_id
 
 
 def _notify_event(kind: str, msg_id: str | None = None) -> None:
@@ -382,18 +414,31 @@ def _notify_event(kind: str, msg_id: str | None = None) -> None:
     return None
 
 
-def _speak(text: str) -> str:
+def _speak(text: str, msg_id: str | None = None) -> str:
+    msg_id = _record_spoken(text, pc.ST_QUEUED, msg_id)
     try:
-        r = requests.post(f"http://127.0.0.1:{_ear_port()}/say", json={"text": text}, timeout=5)
+        r = requests.post(f"http://127.0.0.1:{_ear_port()}/say",
+                          json={"text": text, "msg_id": msg_id, "meta": _spoken_meta.get(msg_id)},
+                          timeout=5)
     except Exception as e:  # noqa: BLE001
         return f"speak failed: {e}"
     body = r.json()
     if body.get("paused"):
+        _record_spoken(text, pc.ST_NOT_SPOKEN_PAUSED, msg_id)
         return PAUSED_NOTE + _heard_while_working()
+    if body.get("away"):
+        _record_spoken(text, pc.ST_NOT_SPOKEN_AWAY, msg_id)
+        return AWAY_NOT_CONNECTED_NOTE + _heard_while_working()
     if body.get("loading"):
+        _record_spoken(text, pc.ST_NOT_SPOKEN_LOADING, msg_id)
         return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
     _touch("last_speak")
-    return f"queued ({body.get('queued', '?')} ahead)" + _heard_while_working()
+    note = f"; {AWAY_SENT_NOTE}" if body.get("route") == pc.ROUTE_PHONE and _away_on() else ""
+    return f"queued ({body.get('queued', '?')} ahead){note}" + _heard_while_working()
+
+
+def _away_on() -> bool:
+    return bool(pc.read_away(HOME)["on"])
 
 
 def _heard_while_working() -> str:
@@ -495,11 +540,38 @@ def end_voice() -> str:
 
 @mcp.tool()
 def set_away(on: bool) -> str:
-    """Tell Larmor the user is stepping away (on=True) or is back (on=False).
+    """Tell Larmor the user is stepping away with their phone (on=True) or is back (on=False).
 
-    Not built yet: Agent B fills this in (writes ~/.larmor/away, releases or reopens
-    the Mac audio, refuses when no phone is paired)."""
-    return "away mode is not available yet"
+    While away, every speak() line goes to their phone and the Mac's mic and speaker are
+    released. Speak your one-line confirmation BEFORE calling set_away(True): this waits
+    for that line to finish on the Mac, then switches. Refused when no phone is paired.
+    """
+    with _call():
+        if not on:
+            pc.away_path(HOME).unlink(missing_ok=True)
+            _metric("away", on=False)
+            return "away mode OFF: your lines play on the Mac again"
+        if not pc.load_secrets(HOME).get("token_hash"):
+            return AWAY_UNPAIRED_NOTE
+        _wait_quiet(10)                          # let the confirmation finish on the Mac
+        keep = bool(pc.load_config(HOME).get("keep_mac_mic"))
+        pc.write_json(pc.away_path(HOME), pc.away_record(True, by="voice", keep_mac_mic=keep))
+        _metric("away", on=True)
+        out = "away mode ON: your lines now go to the user's phone"
+        if not _ear_phone_connected():
+            out += (". The phone page isn't connected right now, so lines are saved and they're "
+                    "notified until it is")
+        return out
+
+
+def _ear_phone_connected() -> bool:
+    """Whether the ear sees the phone page connected (False when there's no ear)."""
+    if not _ear_alive():
+        return False
+    try:
+        return bool(requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1).json().get("phone"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @mcp.tool()

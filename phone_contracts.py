@@ -421,6 +421,13 @@ DEFAULT_PORT = 8443
 DEFAULT_SINK_PORT = 8171
 SINK_HOST = "127.0.0.1"             # never on the LAN
 SINK_PATH = "/sink"
+# On /sink the ear sends audio_start, binary frames, audio_end and flush (the
+# server-to-client shapes above). The bridge sends the ear one message of its own,
+# {type: "phone", connected}, on connect and whenever a phone comes or goes.
+SINK_PHONE = "phone"
+# Body of the ear's POST /stop when the phone's Stop button sent it. Any other
+# /stop from the bridge is a push-to-talk press starting.
+EAR_STOP_BUTTON = "stop_button"
 
 
 def default_config(base: Optional[Any] = None) -> Dict[str, Any]:

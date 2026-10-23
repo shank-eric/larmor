@@ -10,6 +10,9 @@ from aiohttp.test_utils import AioHTTPTestCase  # noqa: E402
 
 import larmor_phone  # noqa: E402
 import phone_contracts as pc  # noqa: E402
+import phone_replies  # noqa: E402
+
+phone_replies.ENGINE = "http://127.0.0.1:9"   # the bridge's state watcher never reaches the real engine
 
 
 class SkeletonTests(AioHTTPTestCase):

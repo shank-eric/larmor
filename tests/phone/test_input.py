@@ -18,6 +18,9 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer  # noqa: E402
 
 import larmor_phone  # noqa: E402
 import phone_contracts as pc  # noqa: E402
+import phone_replies  # noqa: E402
+
+phone_replies.ENGINE = "http://127.0.0.1:9"   # the bridge's state watcher never reaches the real engine
 import phone_input  # noqa: E402
 
 FRAME = b"\x01\x02" * pc.PTT_FRAME_SAMPLES
@@ -82,8 +85,12 @@ class PttBase(AioHTTPTestCase):
         return ws
 
     async def recv(self, ws):
-        msg = await ws.receive(timeout=5)
-        return json.loads(msg.data)
+        """The next push-to-talk message. The replies side's snapshot, state and message
+        pushes (a snapshot follows every good hello) are skipped."""
+        while True:
+            msg = json.loads((await ws.receive(timeout=5)).data)
+            if msg.get("type") not in (pc.S_SNAPSHOT, pc.S_STATE, pc.S_MESSAGE):
+                return msg
 
     async def press(self, ws, turn="t1", frames=30):
         await ws.send_str(pc.encode_msg(pc.C_PTT_START, id=turn))

@@ -23,6 +23,10 @@ Mac-mic turn, back to the Mac. Away mode (~/.larmor/away) sends all of them to t
 and releases the Mac audio the way pause does, without pausing. Each message's 24 kHz
 audio is cached in ~/.larmor/spoken/ and its status appended to spoken.jsonl. See Router.
 
+Speaker log (speaker_log.py): each Mac-mic turn is also embedded in the background and
+logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only: no turn is
+dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off.
+
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
                                  queue a line (refused while paused or while the mic reopens,
@@ -54,6 +58,7 @@ import soxr
 
 import phone_contracts
 import phone_contracts as pc
+import speaker_log
 from smart_turn import SmartTurn
 
 SR = 16000
@@ -1102,6 +1107,7 @@ def main():
         + ("" if audio.up else f" ({mac_audio_released(router)}: mic not opened)"))
 
     vad, turn = Vad(VAD_MODEL), SmartTurn()
+    speaker = speaker_log.start(BASE, log=log)
     pre, pre_n = [], int(PRE_ROLL_S * SR / FRAME)
     speech, in_speech, silent_s, Larmor_s, next_check = [], False, 0.0, 0.0, CHECK_AFTER_S
     barged = False
@@ -1121,6 +1127,8 @@ def main():
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
                   "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2)})
             log(f"turn ({len(audio_)/SR:.1f}s{', barge-in' if interrupted else ''}): {text}")
+            if speaker is not None:                  # log only: for building a voiceprint later
+                speaker.submit(audio_, wall_end)
 
     cand = None   # {"res": {...}, "n": frames at decision, "barged": bool} while its STT runs
 

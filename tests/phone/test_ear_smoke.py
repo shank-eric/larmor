@@ -226,6 +226,17 @@ class MainRunTests(unittest.TestCase):
         self.assertTrue(self.audio.closed)
         self.assertFalse(ear.INFO.exists(), "main() removes ear.json on the way out")
         self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
+        speaker_lines = self.speaker_lines()
+        self.assertEqual([line["wall_clock"] for line in speaker_lines], [turns[0]["wall_clock"]])
+        self.assertEqual(len(speaker_lines[0]["emb"]), 256)
+
+    def speaker_lines(self, timeout=10.0):
+        """The speaker log is written on a background thread, after the turn."""
+        path = self.base / "speaker.jsonl"
+        deadline = time.time() + timeout
+        while time.time() < deadline and not path.exists():
+            time.sleep(0.05)
+        return pc.read_jsonl(path)
 
     def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
         pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))

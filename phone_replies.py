@@ -211,6 +211,24 @@ async def on_disconnect(conn: Any) -> None:
     await _announce(conn.app)
 
 
+async def on_visibility(conn: Any) -> None:
+    """Runs after phone_notify.handle_visible has set conn.visible. Tells the ear whether a
+    phone is available now. A page that just hid stops its live line and any replay at
+    once. A page that just showed gets the snapshot (the latest message, with Play).
+    Nothing plays by itself."""
+    st = _st(conn.app)
+    if not getattr(conn, "visible", False):
+        task = st.plays.pop(conn, None)
+        if task is not None:
+            task.cancel()
+        if st.live is not None and st.live["conn"] is conn:
+            st.live["conn"] = None          # the ear's remaining frames are dropped
+        await _send(conn, pc.S_FLUSH)
+    elif conn.authed:
+        await _send(conn, pc.S_SNAPSHOT, **build_snapshot(conn.app))
+    await _announce(conn.app)
+
+
 # ------------------------------------------------------------------ play ----
 async def handle_play(conn: Any, msg: Dict[str, Any]) -> None:
     """Plays a stored message on this phone: <id>.pcm from the cache when it is complete,
@@ -410,6 +428,8 @@ async def _relay(st: _Replies, m: Dict[str, Any]) -> None:
     kind = m.get("type")
     if kind == pc.S_AUDIO_START:
         conn = st.target
+        if conn is not None and not getattr(conn, "visible", False):
+            conn = None                         # a hidden page gets no audio
         st.live = {"msg_id": m.get("msg_id"), "conn": conn, "muted": False}
         if conn is not None:
             task = st.plays.pop(conn, None)
@@ -432,8 +452,9 @@ async def _relay(st: _Replies, m: Dict[str, Any]) -> None:
 
 
 def phone_connected(app: web.Application) -> bool:
-    """True if at least one authed phone connection is open."""
-    return any(c.authed for c in app["conns"])
+    """True if at least one authed phone page is open AND visible. A hidden page (a locked
+    phone) is not available for reply audio, so the ear treats it like no phone."""
+    return any(c.authed and getattr(c, "visible", False) for c in app["conns"])
 
 
 def resynth_url(engine: str = "http://127.0.0.1:8160") -> str:

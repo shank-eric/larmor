@@ -72,6 +72,12 @@ class Conn:
 
 Handler = Callable[[Conn, Dict[str, Any]], Awaitable[None]]
 
+async def handle_visible(conn: Conn, msg: Dict[str, Any]) -> None:
+    """C records the page's visibility, then B reacts: tell the ear, flush on hide."""
+    await phone_notify.handle_visible(conn, msg)
+    await phone_replies.on_visibility(conn)
+
+
 # The dispatch table. One row per client message type, one owner per handler.
 DISPATCH: Dict[str, Handler] = {
     pc.C_HELLO: phone_input.handle_hello,            # A
@@ -83,7 +89,7 @@ DISPATCH: Dict[str, Handler] = {
     pc.C_PAUSE: phone_replies.handle_pause,          # B
     pc.C_AWAY: phone_replies.handle_away,            # B
     pc.C_PUSH_SUB: phone_notify.handle_push_sub,     # C
-    pc.C_VISIBLE: phone_notify.handle_visible,       # C
+    pc.C_VISIBLE: handle_visible,                    # C, then B
 }
 # Binary frames (PTT audio) go to phone_input.on_audio_frame.
 # On disconnect, phone_input.on_disconnect and phone_replies.on_disconnect run.

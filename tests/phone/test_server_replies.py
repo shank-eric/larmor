@@ -149,6 +149,20 @@ class SpeakTests(unittest.TestCase):
         self.assertEqual([s for _, s in seq], [pc.ST_QUEUED, pc.ST_NOT_SPOKEN_AWAY])
         self.assertEqual(self.mac.samples(), 0)
 
+    def test_away_with_a_hidden_phone_page_saves_notifies_and_plays_nothing(self):
+        # The bridge reports a hidden (locked) page as "not connected", so the ear refuses.
+        self.away()
+        self.audio.state = "away"
+        self.phone.connected = False
+        out = srv.speak("Are you still there?")
+        self.assertTrue(out.startswith(srv.AWAY_NOT_CONNECTED_NOTE), out)
+        seq, _ = self.statuses()
+        self.assertEqual([s for _, s in seq], [pc.ST_QUEUED, pc.ST_NOT_SPOKEN_AWAY])
+        self.assertEqual((self.phone.samples(), self.mac.samples()), (0, 0))
+        events = pc.read_jsonl(pc.notify_log_path(self.home))
+        self.assertEqual(events[-1]["kind"], "speak")
+        self.assertEqual(events[-1]["msg_id"], seq[0][0])
+
     def test_away_with_the_phone_connected(self):
         self.away()
         self.audio.state = "away"

@@ -62,6 +62,12 @@ class RepliesBase(AioHTTPTestCase):
         await ws.send_str(pc.encode_msg(pc.C_HELLO, token=self.token))
         return ws, await self.expect(ws, pc.S_SNAPSHOT)
 
+    async def show(self, ws, on=True):
+        """The page says it is visible (or hidden). Showing answers with a snapshot."""
+        await ws.send_str(pc.encode_msg(pc.C_VISIBLE, on=on))
+        return await self.expect(ws, pc.S_SNAPSHOT if on else pc.S_FLUSH,
+                                 skip=(pc.S_STATE, pc.S_MESSAGE))
+
     async def sink(self):
         """The ear's side of /sink. Returns (ws, first phone-connected message)."""
         ws = await self.session.ws_connect("http://127.0.0.1:%d%s" % (self.sink_srv.port, pc.SINK_PATH))
@@ -142,6 +148,8 @@ class SinkTests(RepliesBase):
         sink, hello = await self.sink()
         self.assertEqual(hello, {"type": pc.SINK_PHONE, "connected": False})
         phone, _ = await self.phone()
+        self.assertFalse(json.loads((await sink.receive(timeout=5)).data)["connected"])   # hidden
+        await self.show(phone)
         self.assertTrue(json.loads((await sink.receive(timeout=5)).data)["connected"])
         frame = b"\x01\x00" * pc.TTS_FRAME_SAMPLES
         await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="m1", rate=24000))
@@ -159,7 +167,9 @@ class SinkTests(RepliesBase):
     async def test_newest_phone_gets_the_audio(self):
         sink, _ = await self.sink()
         old, _ = await self.phone()
+        await self.show(old)
         new, _ = await self.phone()
+        await self.show(new)
         await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="m2", rate=24000))
         await sink.send_bytes(b"\0\0" * 10)
         await sink.send_str(pc.encode_msg(pc.S_AUDIO_END, msg_id="m2"))
@@ -179,6 +189,57 @@ class SinkTests(RepliesBase):
         self.assertTrue(phone_replies._loopback("::1"))
         self.assertFalse(phone_replies._loopback("192.168.86.44"))
         self.assertFalse(phone_replies._loopback(None))
+
+
+class VisibilityTests(RepliesBase):
+    async def announced(self, sink):
+        return json.loads((await sink.receive(timeout=5)).data)["connected"]
+
+    async def test_a_hidden_page_is_not_a_connected_phone(self):
+        sink, hello = await self.sink()
+        self.assertFalse(hello["connected"])
+        ws, _ = await self.phone()
+        self.assertFalse(await self.announced(sink))        # authed but not yet visible
+        await self.show(ws)
+        self.assertTrue(await self.announced(sink))
+        await self.show(ws, on=False)
+        self.assertFalse(await self.announced(sink))
+        self.assertFalse(phone_replies.phone_connected(self.app))
+
+    async def test_visible_again_shows_the_latest_message_and_plays_nothing(self):
+        self.record("a", "Old news.", pc.ST_SPOKEN, 10.0)
+        ws, _ = await self.phone()
+        await self.show(ws, on=False)
+        self.record("b", "Newer.", pc.ST_NOT_SPOKEN_AWAY, 20.0)
+        await self.expect(ws, pc.S_MESSAGE)
+        snap = await self.show(ws)
+        self.assertEqual(snap["last"]["id"], "b")
+        with self.assertRaises(asyncio.TimeoutError):
+            while True:
+                m = await ws.receive(timeout=0.3)
+                self.assertNotEqual(m.type, aiohttp.WSMsgType.BINARY)
+                self.assertNotIn(json.loads(m.data)["type"], (pc.S_AUDIO_START, pc.S_AUDIO_END))
+
+    async def test_hiding_mid_line_flushes_and_drops_the_rest(self):
+        sink, _ = await self.sink()
+        ws, _ = await self.phone()
+        await self.show(ws)
+        await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="m1", rate=24000))
+        await self.expect(ws, pc.S_AUDIO_START)
+        await sink.send_bytes(b"\x01\x00" * 10)
+        await ws.send_str(pc.encode_msg(pc.C_VISIBLE, on=False))
+        while True:                                         # the frame, then the flush
+            m = await ws.receive(timeout=5)
+            if m.type == aiohttp.WSMsgType.TEXT and json.loads(m.data)["type"] == pc.S_FLUSH:
+                break
+        await sink.send_bytes(b"\x01\x00" * 10)
+        await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="m2", rate=24000))
+        await sink.send_bytes(b"\x01\x00" * 10)
+        with self.assertRaises(asyncio.TimeoutError):
+            while True:
+                m = await ws.receive(timeout=0.3)
+                self.assertNotEqual(m.type, aiohttp.WSMsgType.BINARY)
+                self.assertNotIn(json.loads(m.data)["type"], (pc.S_AUDIO_START, pc.S_AUDIO_END))
 
 
 class PlayTests(RepliesBase):
@@ -223,7 +284,7 @@ class PlayTests(RepliesBase):
         self.record("m4", "Slow.", pc.ST_CUT_OFF, 10.0)
         sink, _ = await self.sink()
         ws, _ = await self.phone()
-        await sink.receive(timeout=5)                       # connected: true
+        await self.show(ws)
         await ws.send_str(pc.encode_msg(pc.C_PLAY, msg_id="m4"))
         await self.expect(ws, pc.S_AUDIO_START)
         await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="live", rate=24000))

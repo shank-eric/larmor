@@ -35,6 +35,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional, Protocol
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import onnxruntime as ort
@@ -491,9 +492,36 @@ class Mouth:
                 self._nudge()                             # a resume raced our exit
 
 
+def phone_speech(pcm: bytes, vad) -> tuple:
+    """Gate one phone press with the VAD. Returns (audio, speech_s): the float32 audio
+    trimmed to the speech (with the usual pre-roll and a short tail) and the seconds of
+    speech in it. Same hysteresis as the mic path. The caller owns the VAD (reset here)."""
+    x = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype="<i2").astype(np.float32) / 32768.0
+    if len(x) % FRAME:
+        x = np.concatenate([x, np.zeros(FRAME - len(x) % FRAME, dtype=np.float32)])
+    vad.reset()
+    first = last = None
+    in_speech, speech_frames = False, 0
+    for i in range(len(x) // FRAME):
+        p = vad(x[i * FRAME:(i + 1) * FRAME])
+        if not in_speech:
+            if p >= START_P:
+                in_speech, first, last = True, i, i
+        elif p >= END_P:
+            speech_frames += 1
+            last = i
+    if first is None:
+        return np.zeros(0, dtype=np.float32), 0.0
+    lo = max(0, first - int(PRE_ROLL_S * SR / FRAME)) * FRAME
+    hi = min(len(x) // FRAME, last + 1 + int(CHECK_AFTER_S * SR / FRAME)) * FRAME
+    return x[lo:hi], speech_frames * FRAME / SR
+
+
 class Control(BaseHTTPRequestHandler):
     mouth: Mouth = None
     audio: Audio = None
+    vad = None                          # the phone path's own Silero (made on first press)
+    vad_lock = threading.Lock()
 
     def log_message(self, *a):
         pass
@@ -524,10 +552,56 @@ class Control(BaseHTTPRequestHandler):
             self._send({"error": "not found"}, 404)
 
     def _handle_inject(self):
-        """POST /inject?interrupt=0|1: Agent A fills this in. Body is raw 16 kHz int16
-        PCM with an X-Phone-Turn-Id header; reply is {ok, text, dropped}. Shape in
-        phone_contracts.py. Done means a phone press becomes a channel "phone" turn."""
-        self._send({"error": "not implemented"}, 501)
+        """POST /inject?interrupt=0|1: a phone press. Body is raw 16 kHz int16 PCM with an
+        X-Phone-Turn-Id header; reply is {ok, text, dropped} (shape in phone_contracts.py).
+        The VAD gates it like a mic turn, then it becomes a channel "phone" turn."""
+        url = urlsplit(self.path)
+        interrupt = parse_qs(url.query).get("interrupt", ["0"])[0] == "1"
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > int(MAX_TURN_S * SR) * 2 + 65536:
+            self._send({"error": "too long"}, 413)
+            return
+        pcm = self.rfile.read(n)
+        turn_id = self.headers.get("X-Phone-Turn-Id") or ""
+
+        def reply(ok=False, text="", dropped=None):
+            self._send({"ok": ok, "text": text, "dropped": dropped})
+
+        if paused():
+            reply(dropped="paused")
+            return
+        try:
+            engine = requests.get(f"{ENGINE}/health", timeout=1).json().get("state", "ready")
+        except Exception:
+            engine = "ready"            # it won't say: let transcribe report what's wrong
+        if self.audio.state == "starting" or engine in ("loading", "downloading"):
+            reply(dropped="loading")
+            return
+        with self.vad_lock:
+            if self.vad is None:
+                Control.vad = Vad(VAD_MODEL)
+            audio_, speech_s = phone_speech(pcm, self.vad)
+        if speech_s < MIN_SPEECH_S:
+            log(f"phone press dropped: {speech_s:.2f}s of speech")
+            reply(dropped="too_short")
+            return
+        # Pressing while Claude talks: stop it (the same call the mic's barge-in commits with).
+        interrupted = bool(self.mouth.speaking or interrupt)
+        if interrupted:
+            self.mouth.stop()
+        text = transcribe(audio_)
+        if paused():
+            reply(dropped="paused")
+            return
+        if not text:
+            reply(dropped="too_short")
+            return
+        emit({"type": "turn", "channel": "phone", "text": text, "is_final": True,
+              "is_turn_end": True, "wall_clock": time.time(), "aec": False,
+              "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2),
+              "turn_id": turn_id})
+        log(f"phone turn ({len(audio_)/SR:.1f}s{', barge-in' if interrupted else ''}): {text}")
+        reply(ok=True, text=text)
 
     def do_POST(self):
         if not self._local():

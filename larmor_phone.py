@@ -39,6 +39,7 @@ import phone_notify
 import phone_replies
 
 PHONE_DIR = Path(__file__).resolve().parent / "phone"
+HELLO_TIMEOUT_S = 10    # a socket that has not said hello by then is closed
 
 
 class Conn:
@@ -100,6 +101,13 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
     conn = Conn(request.app, ws, request)
     request.app["conns"].add(conn)
+
+    async def hello_deadline() -> None:
+        await asyncio.sleep(HELLO_TIMEOUT_S)
+        if not conn.authed:
+            await ws.close()
+
+    deadline = asyncio.ensure_future(hello_deadline())
     try:
         async for raw in ws:
             if raw.type == WSMsgType.TEXT:
@@ -115,6 +123,10 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     await DISPATCH[msg["type"]](conn, msg)
                 except NotImplementedError:
                     await conn.error(pc.ERR_INTERNAL)   # stub not filled in yet
+                except (ConnectionError, RuntimeError):
+                    break                                 # socket closed under a handler
+                except Exception:  # noqa: BLE001  one bad message must not end the loop
+                    await conn.error(pc.ERR_INTERNAL)
                 if msg["type"] == pc.C_HELLO and not conn.authed:
                     break                                 # bad token: handle_hello sent the error
             elif raw.type == WSMsgType.BINARY:
@@ -123,6 +135,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             elif raw.type == WSMsgType.ERROR:
                 break
     finally:
+        deadline.cancel()
         request.app["conns"].discard(conn)
         await phone_input.on_disconnect(conn)
         await phone_replies.on_disconnect(conn)
@@ -140,6 +153,7 @@ def make_app(base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
     app["base"] = Path(base) if base is not None else None
     app["config"] = config if config is not None else pc.load_config(base)
     app["conns"] = set()
+    app["press_tasks"] = set()    # Agent A: finishing presses (transcripts in flight)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
     app.router.add_static("/", str(PHONE_DIR), show_index=False)

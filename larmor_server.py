@@ -35,6 +35,17 @@ EAR_INFO = HOME / "ear.json"
 # delivers speech mid-work at tool boundaries). Shared so nothing arrives twice.
 DELIVERED = HOME / "delivered_until"
 EAR_LOG = HOME / "ear.log"
+# The user's pause toggle (menu bar): while it exists the ear releases the mic and says
+# nothing, speak() and listen() say so at once, and the Stop hook lets a turn end.
+PAUSED = HOME / "paused"
+PAUSED_NOTE = "voice paused by user: not spoken. Reply in text until they resume."
+LISTEN_PAUSED_NOTE = "(voice paused by user: reply in text, nothing they say is heard until they resume)"
+# After a long pause the engine unloads its models; right after resume they reload.
+LOADING_NOTE = ("voice loading: the speech models are reloading after a long pause (a few seconds). "
+                "{what} Reply in text, or try again in a moment.")
+# Pause stops the ear's audio helper so the mic is free for other apps; resume reopens it.
+MIC_LOADING_NOTE = ("voice loading: the microphone is reopening after a pause (a second or two). "
+                    "{what} Try again in a moment.")
 EAR_SCRIPT = str(Path(__file__).resolve().parent / "larmor_ear.py")
 ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")
 
@@ -71,6 +82,8 @@ mode (or type /larmor or $larmor). Then:
   in agents with Larmor's hooks, after your next tool call). Treat it as their turn: acknowledge
   it and change course if it redirects you. It will not come through listen() again.
 - If listen() says you were cut off, open with a couple of words owning it, then answer.
+- If speak() or listen() says voice is paused by the user, reply in text and keep working;
+  pick voice up when they resume or type "voice on" (call start_voice()).
 - Don't write on-screen summaries of what you just said aloud. Your reply is the speak() call.
 """
 
@@ -123,6 +136,21 @@ def _owns_mic() -> bool:
     if owner is None or owner == OWNER or not _pid_alive(owner):
         return True
     return (time.time() - float(s.get("last_listen", 0) or 0)) > LEASE_S
+
+
+def _paused() -> bool:
+    return PAUSED.exists()
+
+
+def _engine_state() -> str | None:
+    try:
+        return requests.get(f"{ENGINE}/health", timeout=1).json().get("state")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _loading() -> bool:
+    return _engine_state() in ("unloaded", "loading")
 
 
 def _touch(field: str) -> None:
@@ -207,6 +235,10 @@ def _listen(timeout_s: float) -> str:
         _state["buffered"].clear()
         _skip_turns()
     _touch("last_listen")
+    if not _paused() and _loading():
+        return LOADING_NOTE.format(what="Nothing they say is heard yet.")
+    if not _paused() and _ear_alive() and not _ear_audio_up(5):
+        return MIC_LOADING_NOTE.format(what="Nothing they say is heard yet.")
     deadline = t_call + timeout_s
     turns: list[dict] = []
     while True:
@@ -215,7 +247,11 @@ def _listen(timeout_s: float) -> str:
         done = _delivered()
         turns = [t for t in _state["buffered"] if t["t_user_end"] > done]
         _state["buffered"] = []
-        if turns or time.time() >= deadline:
+        if turns:
+            break
+        if _paused():                            # checked each poll: a pause mid-listen returns too
+            return LISTEN_PAUSED_NOTE
+        if time.time() >= deadline:
             break
         time.sleep(POLL_S)
     if not turns:
@@ -247,6 +283,22 @@ def _ear_port() -> int:
         except (OSError, ValueError, KeyError):
             time.sleep(0.1)
     raise RuntimeError("ear control port not available")
+
+
+def _ear_audio_up(max_s: float) -> bool:
+    """True once the ear has the mic open, waiting up to max_s for it: right after a
+    pause ends it reopens the mic (about a second). An ear too old to say counts as up."""
+    end = time.time() + max_s
+    while True:
+        try:
+            st = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1).json()
+        except Exception:  # noqa: BLE001
+            return True                          # let the real call report what's wrong
+        if st.get("audio", "up") == "up":
+            return True
+        if _paused() or time.time() >= end:
+            return False
+        time.sleep(0.1)
 
 
 def _start_ear() -> None:
@@ -300,6 +352,14 @@ def speak(text: str) -> str:
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         return "voice mode is off: call start_voice() first"
     with _call():
+        if _paused():
+            return PAUSED_NOTE + _heard_while_working()
+        if _loading():
+            return LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
+        if not _ear_audio_up(3):
+            if _paused():
+                return PAUSED_NOTE + _heard_while_working()
+            return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
         return _speak(text)
 
 
@@ -308,8 +368,13 @@ def _speak(text: str) -> str:
         r = requests.post(f"http://127.0.0.1:{_ear_port()}/say", json={"text": text}, timeout=5)
     except Exception as e:  # noqa: BLE001
         return f"speak failed: {e}"
+    body = r.json()
+    if body.get("paused"):
+        return PAUSED_NOTE + _heard_while_working()
+    if body.get("loading"):
+        return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
     _touch("last_speak")
-    return f"queued ({r.json().get('queued', '?')} ahead)" + _heard_while_working()
+    return f"queued ({body.get('queued', '?')} ahead)" + _heard_while_working()
 
 
 def _heard_while_working() -> str:
@@ -358,8 +423,13 @@ def start_voice() -> str:
         return (f"another agent is actively in voice mode (last heard {idle}s ago). "
                 f"End voice mode there first, or if that session is gone, wait "
                 f"{int(LEASE_S)}s and try again.")
+    PAUSED.unlink(missing_ok=True)               # asking to talk ends a pause
     try:
-        if requests.get(f"{ENGINE}/health", timeout=2).json().get("state") != "ready":
+        st = requests.get(f"{ENGINE}/health", timeout=2).json().get("state")
+        if st in ("unloaded", "loading"):
+            return ("voice loading: the speech models are reloading after a long pause. "
+                    "Call start_voice() again in a few seconds.")
+        if st != "ready":
             return "the Larmor engine isn't ready yet (models may still be downloading; see the menu-bar icon)"
     except Exception:  # noqa: BLE001
         return "the Larmor engine isn't running: start the Larmor menu-bar app"
@@ -407,7 +477,8 @@ def end_voice() -> str:
 @mcp.tool()
 def voice_status() -> str:
     """Health check: engine state, whether voice mode is on, recent listen latency."""
-    out = {"voice_mode_on": bool(_read_session().get("on")), "ear_running": _ear_alive()}
+    out = {"voice_mode_on": bool(_read_session().get("on")), "paused": _paused(),
+           "ear_running": _ear_alive()}
     try:
         h = requests.get(f"{ENGINE}/health", timeout=2).json()
         out["engine"] = {k: h.get(k) for k in ("state", "progress", "detail")}

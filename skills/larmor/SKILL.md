@@ -91,6 +91,17 @@ returned by `listen()` again.
 
 This is one more reason to narrate long work: every progress beat is also a chance to hear them.
 
+## When the user pauses voice
+
+The user can pause voice from the menu bar (say, to talk to someone in the room). While it's
+paused, `speak()` says **voice paused by user** and plays nothing, and `listen()` returns
+**(voice paused by user)** at once. Then reply in text, keep working, and don't keep calling
+`listen()`; the Stop hook lets your turn end. Pick voice up again when a `speak()` goes through,
+or when they type "voice on": call `start_voice()` (it ends the pause), then `speak()` and `listen()`.
+
+After a long pause the speech models unload to save memory, so for a few seconds after resuming
+`speak()`, `listen()` and `start_voice()` say **voice loading**. Reply in text and try again shortly.
+
 ## Interruptions
 
 If `listen` returns something that contradicts or redirects your current work — "stop", "no, the

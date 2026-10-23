@@ -12,10 +12,16 @@ decision: the user starts talking while we're playing -> pause playback at once
 (SIGUSR1 flushes it in one render block), then stop or resume. No word matching,
 no transcript of our own voice.
 
+Pause (~/.larmor/paused exists, toggled from the menu bar): playback stops at once and
+larmor_audio is stopped, so the mic and speaker are released for other apps (an open
+VoiceProcessingIO unit turns their mic down ~40 dB). No barge-in, no transcription, no
+turns, nothing kept for later. On resume a fresh larmor_audio starts (about a second).
+
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
-    POST /say  {"text": "..."}   queue a line (sentences render ahead of playback)
+    POST /say  {"text": "..."}   queue a line (refused while paused or while the mic reopens)
     POST /stop                   stop talking now, drop anything queued
-    GET  /state                  {"speaking": bool, "queued": n}
+    GET  /state                  {"speaking": bool, "queued": n, "paused": bool,
+                                  "audio": "starting"|"up"|"paused"}
 """
 import json
 import os
@@ -45,6 +51,7 @@ AUDIO_BIN = os.getenv("LARMOR_AUDIO_BIN", str(HERE / "native" / "larmor_audio"))
 ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")   # engine/larmor_engine.py
 OUT = Path(os.getenv("LARMOR_TURNS", os.path.expanduser("~/.larmor/turns.jsonl")))
 INFO = Path(os.path.expanduser("~/.larmor/ear.json"))
+PAUSED = Path(os.path.expanduser("~/.larmor/paused"))   # the user's pause toggle (menu bar)
 
 START_P, END_P = 0.6, 0.35        # VAD hysteresis: enter speech above START, leave below END
 MIN_SPEECH_S = 0.30               # shorter than this is a click or a cough
@@ -137,6 +144,10 @@ def emit(ev: dict):
         f.write(json.dumps(ev) + "\n")
 
 
+def paused() -> bool:
+    return PAUSED.exists()
+
+
 def parent_alive() -> bool:
     if not PARENT:
         return True
@@ -148,60 +159,114 @@ def parent_alive() -> bool:
 
 
 class Audio:
-    """The larmor_audio helper: echo-cancelled mic out of stdout, playback into stdin."""
+    """The larmor_audio helper: echo-cancelled mic out of stdout, playback into stdin.
+
+    Stopped while the user has voice paused, so Larmor holds no mic and no speaker:
+    an open VoiceProcessingIO unit turns every other app's mic down by about 40 dB
+    (a Teams call hears nothing). Resume starts a fresh one (about a second)."""
 
     def __init__(self):
-        self.p = subprocess.Popen([AUDIO_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, bufsize=0)
+        self.p = None
         self.mic_rate = None
         self.ref_rate = None
-        self.ready = threading.Event()
-        threading.Thread(target=self._stderr, daemon=True).start()
-        if not self.ready.wait(10):
-            raise RuntimeError("larmor_audio never announced its formats")
+        self.state = "starting"         # starting | up | paused, reported by GET /state
 
-    def _stderr(self):
-        for raw in self.p.stderr:
+    @property
+    def up(self) -> bool:
+        return self.state == "up" and self.p is not None and self.p.poll() is None
+
+    def start(self):
+        p = subprocess.Popen([AUDIO_BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, bufsize=0)
+        rates, ready = {}, threading.Event()
+        threading.Thread(target=self._stderr, args=(p, rates, ready), daemon=True).start()
+        ready.wait(10)
+        if "mic" not in rates or "ref" not in rates:
+            self._end(p)
+            raise RuntimeError("larmor_audio never announced its formats")
+        # set only once known: the mouth may read ref_rate at any time
+        self.mic_rate, self.ref_rate = rates["mic"], rates["ref"]
+        self.p = p
+        self.state = "up"
+
+    @staticmethod
+    def _stderr(p, rates, ready):
+        for raw in p.stderr:
             line = raw.decode(errors="replace").strip()
             if m := re.match(r"REF_FORMAT sr=(\d+)", line):
-                self.ref_rate = int(m.group(1))
+                rates["ref"] = int(m.group(1))
             elif m := re.match(r"FORMAT sr=(\d+)", line):
-                self.mic_rate = int(m.group(1))
+                rates["mic"] = int(m.group(1))
             elif line.startswith("FLUSHED"):
                 pass
             else:
                 log("audio:", line)
-            if self.mic_rate and self.ref_rate:
-                self.ready.set()
+            if "mic" in rates and "ref" in rates:
+                ready.set()
+        ready.set()                     # it exited before announcing: don't wait out the timeout
 
     def frames(self):
         """Yield 16 kHz float32 mono chunks of the echo-cancelled mic."""
+        p = self.p
         rs = soxr.ResampleStream(self.mic_rate, SR, 1, dtype="float32")
         while True:
-            b = self.p.stdout.read(4096)
+            try:
+                b = p.stdout.read(4096)
+                if len(b) % 2:
+                    b += p.stdout.read(1)
+            except (OSError, ValueError):   # stopped under us
+                return
             if not b:
                 return
-            if len(b) % 2:
-                b += self.p.stdout.read(1)
             x = np.frombuffer(b, dtype=np.int16).astype(np.float32) / 32768.0
             y = rs.resample_chunk(x)
             if len(y):
                 yield y
 
     def play(self, pcm_i16: bytes):
-        self.p.stdin.write(pcm_i16)
+        p = self.p
+        if p is None:
+            return                      # paused or reopening: nothing to play into
+        try:
+            p.stdin.write(pcm_i16)
+        except (OSError, ValueError):   # it was stopped mid-write
+            pass
 
     def flush(self):
+        p = self.p
+        if p is None:
+            return
         try:
-            self.p.send_signal(signal.SIGUSR1)
+            p.send_signal(signal.SIGUSR1)
         except OSError:
             pass
 
-    def close(self):
+    def stop(self, state: str = "paused"):
+        """Close the VPIO unit by ending the helper: the OS releases the mic and the
+        speaker as the process exits."""
+        self.state = state
+        p, self.p = self.p, None
+        if p is not None:
+            self._end(p)
+
+    @staticmethod
+    def _end(p):
         try:
-            self.p.terminate()
+            p.terminate()
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
         except OSError:
             pass
+        for f in (p.stdin, p.stdout):
+            try:
+                f.close()
+            except (OSError, ValueError):
+                pass
+
+    def close(self):
+        self.stop("stopped")
 
 
 def is_backchannel(text: str) -> bool:
@@ -416,6 +481,7 @@ class Mouth:
 
 class Control(BaseHTTPRequestHandler):
     mouth: Mouth = None
+    audio: Audio = None
 
     def log_message(self, *a):
         pass
@@ -440,7 +506,8 @@ class Control(BaseHTTPRequestHandler):
         if not self._local():
             return
         if self.path == "/state":
-            self._send({"speaking": self.mouth.speaking, "queued": self.mouth.lines.qsize()})
+            self._send({"speaking": self.mouth.speaking, "queued": self.mouth.lines.qsize(),
+                        "paused": paused(), "audio": self.audio.state})
         else:
             self._send({"error": "not found"}, 404)
 
@@ -450,6 +517,12 @@ class Control(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         if self.path == "/say":
+            if paused():
+                self._send({"ok": False, "paused": True, "queued": 0})
+                return
+            if not self.audio.up:
+                self._send({"ok": False, "loading": True, "queued": 0})
+                return
             self.mouth.say(body.get("text", ""))
             self._send({"ok": True, "queued": self.mouth.lines.qsize()})
         elif self.path == "/stop":
@@ -464,13 +537,43 @@ def main():
     except Exception:
         pass
     audio = Audio()
+    if not paused():
+        audio.start()
     mouth = Mouth(audio)
-    Control.mouth = mouth
+    Control.mouth, Control.audio = mouth, audio
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Control)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     INFO.parent.mkdir(exist_ok=True)
     INFO.write_text(json.dumps({"port": srv.server_address[1], "pid": os.getpid()}))
-    log(f"up: mic {audio.mic_rate} Hz, speaker {audio.ref_rate} Hz, control :{srv.server_address[1]}")
+    log(f"up: mic {audio.mic_rate} Hz, speaker {audio.ref_rate} Hz, control :{srv.server_address[1]}"
+        + ("" if audio.up else " (paused: mic not opened)"))
+
+    def hold_while_paused() -> bool:
+        """The user paused voice: stop talking and stop larmor_audio, so no mic or speaker
+        unit is held, then wait. Reopens it on resume. False if our parent went away."""
+        mouth.stop()
+        audio.stop("paused")
+        log("paused by the user: microphone released, playback stopped")
+        last = time.time()
+        while paused():
+            time.sleep(0.04)
+            if time.time() - last > 2:
+                last = time.time()
+                if not parent_alive():
+                    log("parent gone, exiting")
+                    return False
+        audio.state = "starting"        # /say answers "loading" until the mic is back
+        for attempt in range(3):
+            try:
+                audio.start()
+                break
+            except RuntimeError as e:
+                log(f"resume: reopening the mic failed ({e})")
+                if attempt == 2:
+                    raise
+                time.sleep(1)
+        log(f"resumed: mic reopened ({audio.mic_rate} Hz, speaker {audio.ref_rate} Hz)")
+        return True
 
     vad, turn = Vad(VAD_MODEL), SmartTurn()
     pre, pre_n = [], int(PRE_ROLL_S * SR / FRAME)
@@ -483,7 +586,7 @@ def main():
     last_check = time.time()
 
     def emit_turn(text, audio_, wall_end, interrupted):
-        if text:
+        if text and not paused():
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
                   "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2)})
@@ -513,102 +616,115 @@ def main():
         log(f"barge-in: resumed ({why})")
 
     try:
-        for chunk in audio.frames():
-            if time.time() - last_check > 2:
-                last_check = time.time()
-                if not parent_alive():
-                    log("parent gone, exiting")
+        while True:
+            if paused():
+                if not hold_while_paused():
                     return
-            buf = np.concatenate([buf, chunk])
-            while len(buf) >= FRAME:
-                fr, buf = buf[:FRAME], buf[FRAME:]
-                p = vad(fr)
-                if not in_speech:
-                    pre.append(fr)
-                    if len(pre) > pre_n:
-                        pre.pop(0)
-                    if held:                      # safety: never stay paused with no speech
-                        let_go("no speech")
-                    if p >= START_P:
-                        in_speech, speech, pre = True, list(pre), []
-                        silent_s, Larmor_s, next_check, barged = 0.0, 0.0, CHECK_AFTER_S, False
-                        probe = None
-                    continue
-                speech.append(fr)
-                if p >= END_P:
-                    Larmor_s += fs
-                    silent_s, next_check = 0.0, CHECK_AFTER_S
-                else:
-                    silent_s += fs
-                # barge-in, stage 1: their voice while we talk -> pause at once.
-                if not barged and not held and Larmor_s >= BARGE_IN_S and mouth.speaking:
-                    held = True
-                    mouth.pause()
-                    log("barge-in: paused")
-                # stage 2: still going -> it's a real interruption.
-                if held and Larmor_s >= COMMIT_S:
-                    commit(f"{Larmor_s:.1f}s of speech")
-                    probe = None
-                # or they stopped short: was that a word that matters?
-                if held and probe is None and silent_s >= PROBE_AFTER_S:
-                    probe = start_candidate(np.concatenate(speech))
-                if probe is not None and silent_s == 0.0:
-                    probe = None                  # talking again; COMMIT_S will decide
-                if probe is not None and not probe["th"].is_alive():
-                    text = probe["res"]["text"] or ""
-                    probe = None
-                    if is_backchannel(text):
-                        let_go(f"{text!r} is a backchannel")
-                        in_speech, speech = False, []
-                        vad.reset()
+                in_speech, speech, pre, buf = False, [], [], np.zeros(0, dtype=np.float32)
+                held = barged = False
+                cand = probe = None
+                vad.reset()
+            for chunk in audio.frames():
+                if time.time() - last_check > 2:
+                    last_check = time.time()
+                    if not parent_alive():
+                        log("parent gone, exiting")
+                        return
+                if paused():                          # release the mic; hold below
+                    break
+                buf = np.concatenate([buf, chunk])
+                while len(buf) >= FRAME:
+                    fr, buf = buf[:FRAME], buf[FRAME:]
+                    p = vad(fr)
+                    if not in_speech:
+                        pre.append(fr)
+                        if len(pre) > pre_n:
+                            pre.pop(0)
+                        if held:                      # safety: never stay paused with no speech
+                            let_go("no speech")
+                        if p >= START_P:
+                            in_speech, speech, pre = True, list(pre), []
+                            silent_s, Larmor_s, next_check, barged = 0.0, 0.0, CHECK_AFTER_S, False
+                            probe = None
                         continue
-                    commit(f"{text!r}")
-                    emit_turn(text, np.concatenate(speech), time.time(), True)
-                    in_speech, speech = False, []
-                    vad.reset()
-                    continue
-                if held:
-                    continue                      # undecided: no turn logic until it is
-                if cand is not None and silent_s == 0.0:
-                    log("kept talking -> candidate dropped")
-                    cand = None
-                if cand is not None and not cand["th"].is_alive():
-                    text = cand["res"]["text"] or ""
-                    if text and ends_mid_thought(text) and silent_s < MAX_PAUSE_S:
-                        log(f"pause {silent_s:.1f}s, text ends mid-thought ({text[-30:]!r}) -> waiting")
-                        cand = None
+                    speech.append(fr)
+                    if p >= END_P:
+                        Larmor_s += fs
+                        silent_s, next_check = 0.0, CHECK_AFTER_S
                     else:
-                        emit_turn(text, cand["audio"], time.time(), barged)
-                        cand = None
+                        silent_s += fs
+                    # barge-in, stage 1: their voice while we talk -> pause at once.
+                    if not barged and not held and Larmor_s >= BARGE_IN_S and mouth.speaking:
+                        held = True
+                        mouth.pause()
+                        log("barge-in: paused")
+                    # stage 2: still going -> it's a real interruption.
+                    if held and Larmor_s >= COMMIT_S:
+                        commit(f"{Larmor_s:.1f}s of speech")
+                        probe = None
+                    # or they stopped short: was that a word that matters?
+                    if held and probe is None and silent_s >= PROBE_AFTER_S:
+                        probe = start_candidate(np.concatenate(speech))
+                    if probe is not None and silent_s == 0.0:
+                        probe = None                  # talking again; COMMIT_S will decide
+                    if probe is not None and not probe["th"].is_alive():
+                        text = probe["res"]["text"] or ""
+                        probe = None
+                        if is_backchannel(text):
+                            let_go(f"{text!r} is a backchannel")
+                            in_speech, speech = False, []
+                            vad.reset()
+                            continue
+                        commit(f"{text!r}")
+                        emit_turn(text, np.concatenate(speech), time.time(), True)
                         in_speech, speech = False, []
                         vad.reset()
                         continue
-                if cand is not None:
-                    continue                      # its transcript is still coming back
-                dur = len(speech) * fs
-                hard = dur >= MAX_TURN_S or silent_s >= MAX_PAUSE_S
-                done = hard
-                if not done and silent_s >= next_check and Larmor_s >= MIN_SPEECH_S:
-                    pc = turn.p_complete(np.concatenate(speech))
-                    need = done_threshold(silent_s)
-                    done = pc >= need
-                    next_check = silent_s + RECHECK_EVERY_S
-                    log(f"pause {silent_s:.1f}s, P(done)={pc:.2f} (need {need:.2f}) -> "
-                        f"{'checking text' if done else 'waiting'}")
-                if done:
-                    if Larmor_s < MIN_SPEECH_S:
-                        if held:
-                            let_go("too short to be speech")
-                        in_speech, speech = False, []
-                        vad.reset()
-                        continue
-                    cand = start_candidate(np.concatenate(speech))
-                    if hard:                      # no second-guessing at the hard caps
-                        cand["th"].join()
-                        emit_turn(cand["res"]["text"] or "", cand["audio"], time.time(), barged)
+                    if held:
+                        continue                      # undecided: no turn logic until it is
+                    if cand is not None and silent_s == 0.0:
+                        log("kept talking -> candidate dropped")
                         cand = None
-                        in_speech, speech = False, []
-                        vad.reset()
+                    if cand is not None and not cand["th"].is_alive():
+                        text = cand["res"]["text"] or ""
+                        if text and ends_mid_thought(text) and silent_s < MAX_PAUSE_S:
+                            log(f"pause {silent_s:.1f}s, text ends mid-thought ({text[-30:]!r}) -> waiting")
+                            cand = None
+                        else:
+                            emit_turn(text, cand["audio"], time.time(), barged)
+                            cand = None
+                            in_speech, speech = False, []
+                            vad.reset()
+                            continue
+                    if cand is not None:
+                        continue                      # its transcript is still coming back
+                    dur = len(speech) * fs
+                    hard = dur >= MAX_TURN_S or silent_s >= MAX_PAUSE_S
+                    done = hard
+                    if not done and silent_s >= next_check and Larmor_s >= MIN_SPEECH_S:
+                        pc = turn.p_complete(np.concatenate(speech))
+                        need = done_threshold(silent_s)
+                        done = pc >= need
+                        next_check = silent_s + RECHECK_EVERY_S
+                        log(f"pause {silent_s:.1f}s, P(done)={pc:.2f} (need {need:.2f}) -> "
+                            f"{'checking text' if done else 'waiting'}")
+                    if done:
+                        if Larmor_s < MIN_SPEECH_S:
+                            if held:
+                                let_go("too short to be speech")
+                            in_speech, speech = False, []
+                            vad.reset()
+                            continue
+                        cand = start_candidate(np.concatenate(speech))
+                        if hard:                      # no second-guessing at the hard caps
+                            cand["th"].join()
+                            emit_turn(cand["res"]["text"] or "", cand["audio"], time.time(), barged)
+                            cand = None
+                            in_speech, speech = False, []
+                            vad.reset()
+            else:
+                log("larmor_audio exited, stopping")   # not a pause: same as before, the ear ends
+                return
     finally:
         audio.close()
         try:

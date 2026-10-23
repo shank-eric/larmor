@@ -18,6 +18,8 @@ from pathlib import Path
 
 import rumps
 
+import away_menu
+import phone_contracts
 from bridge_auto import AwayAutostart
 from phone_bridge import PhoneBridge
 
@@ -130,7 +132,10 @@ class App(rumps.App):
         self.bridge = PhoneBridge()
         self.away_autostart = AwayAutostart(self.bridge, log=self.log)
         self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
-        self.menu = [self.status, None, self.pause, self.toggle, self.bridge_item,
+        self.away_status = rumps.MenuItem("Away: off")
+        self.away_end = rumps.MenuItem(away_menu.END_TITLE)
+        self.menu = [self.status, self.away_status, None, self.away_end, self.pause, self.toggle,
+                     self.bridge_item,
                      rumps.MenuItem("Send feedback…", callback=self.on_feedback),
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
@@ -151,14 +156,19 @@ class App(rumps.App):
         h = fetch_health()
         st = (h or {}).get("state") or ("starting" if self.engine.wanted else "stopped")
         paused = PAUSED.exists()
-        self.set_symbol(SYMBOL["paused"] if paused else SYMBOL.get(st, SYMBOL["starting"]))
+        away = phone_contracts.read_away()
+        bridge_running = self.bridge.running
+        self.set_symbol(away_menu.symbol(SYMBOL.get(st, SYMBOL["starting"]), st, paused,
+                                         away["on"], SYMBOL["paused"]))
         self.title = f" {int(h['progress'] * 100)}%" if st == "downloading" and h.get("total_mb") else ""
         self.status.title = describe(h, self.engine.wanted)
         if paused and st == "ready":
             self.status.title = "Voice paused — microphone released"
         self.pause.title = "Resume voice" if paused else "Pause voice"
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
-        self.bridge_item.title = "Stop phone bridge" if self.bridge.running else "Start phone bridge"
+        self.bridge_item.title = "Stop phone bridge" if bridge_running else "Start phone bridge"
+        self.away_status.title = away_menu.status_line(away, bridge_running)
+        self.away_end.set_callback(self.on_end_away if away["on"] else None)   # greyed out when off
         ready = st == "ready"
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
@@ -207,6 +217,11 @@ class App(rumps.App):
                 rumps.alert("The phone can't reach Larmor", verdict.message)
                 return
             self.bridge.start()
+        self.refresh()
+
+    def on_end_away(self, _):
+        """Same as the phone's "I'm back": replies move back to the Mac."""
+        away_menu.end_away()
         self.refresh()
 
     def on_feedback(self, _):

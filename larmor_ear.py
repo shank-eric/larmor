@@ -34,6 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional, Protocol
 
 import numpy as np
 import onnxruntime as ort
@@ -156,6 +157,17 @@ def parent_alive() -> bool:
         return True
     except OSError:
         return False
+
+
+class Sink(Protocol):
+    """Where Mouth sends 16-bit PCM. Audio (the VPIO helper) is one; the phone's
+    sink (Agent B) is the other. Mouth only needs these three members."""
+
+    ref_rate: Optional[int]             # sample rate the sink plays at; None until known
+
+    def play(self, pcm_i16: bytes) -> None: ...
+
+    def flush(self) -> None: ...
 
 
 class Audio:
@@ -511,8 +523,17 @@ class Control(BaseHTTPRequestHandler):
         else:
             self._send({"error": "not found"}, 404)
 
+    def _handle_inject(self):
+        """POST /inject?interrupt=0|1: Agent A fills this in. Body is raw 16 kHz int16
+        PCM with an X-Phone-Turn-Id header; reply is {ok, text, dropped}. Shape in
+        phone_contracts.py. Done means a phone press becomes a channel "phone" turn."""
+        self._send({"error": "not implemented"}, 501)
+
     def do_POST(self):
         if not self._local():
+            return
+        if self.path.split("?", 1)[0] == "/inject":     # raw PCM body, so before the JSON parse
+            self._handle_inject()
             return
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")

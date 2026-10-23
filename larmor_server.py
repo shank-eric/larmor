@@ -219,6 +219,7 @@ def listen(timeout_s: float = 300.0) -> str:
     if _calls["off_why"] and not _ear_alive():
         return AUTO_OFF_NOTE.format(why=_calls["off_why"])
     with _call():
+        _notify_event("waiting")
         return _listen(timeout_s)
 
 
@@ -352,6 +353,8 @@ def speak(text: str) -> str:
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         return "voice mode is off: call start_voice() first"
     with _call():
+        msg_id = _record_spoken(text, "queued")
+        _notify_event("speak", msg_id=msg_id)
         if _paused():
             return PAUSED_NOTE + _heard_while_working()
         if _loading():
@@ -361,6 +364,22 @@ def speak(text: str) -> str:
                 return PAUSED_NOTE + _heard_while_working()
             return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
         return _speak(text)
+
+
+def _record_spoken(text: str, status: str, msg_id: str | None = None) -> str | None:
+    """Agent B fills this in. Append {id, wall, text, session_id, project, status, audio,
+    rate, complete} to ~/.larmor/spoken.jsonl (shape in phone_contracts.py) and return the
+    message id, to pass on to the ear's /say. Called once per speak() with "queued"; B moves
+    it to the paused, loading and away branches with their own status. Must never raise
+    into speak(). Does nothing until then."""
+    return None
+
+
+def _notify_event(kind: str, msg_id: str | None = None) -> None:
+    """Agent C fills this in. Append {kind, session_id, project, wall, msg_id?} to
+    ~/.larmor/notify.jsonl (kinds in phone_contracts.py). Append only: the bridge decides
+    whether to send. Must never raise into speak() or listen(). Does nothing until then."""
+    return None
 
 
 def _speak(text: str) -> str:
@@ -472,6 +491,15 @@ def end_voice() -> str:
     _calls["off_why"] = None
     _metric("voice_end")
     return "voice mode OFF"
+
+
+@mcp.tool()
+def set_away(on: bool) -> str:
+    """Tell Larmor the user is stepping away (on=True) or is back (on=False).
+
+    Not built yet: Agent B fills this in (writes ~/.larmor/away, releases or reopens
+    the Mac audio, refuses when no phone is paired)."""
+    return "away mode is not available yet"
 
 
 @mcp.tool()

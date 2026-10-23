@@ -265,6 +265,7 @@ class _Notify:
     def __init__(self) -> None:
         self.task = None
         self.last_sent = {}         # session key -> time of the last push
+        self.last_sent_kind = {}    # session key -> the kind of the last push
         self.pending = {}           # rid -> {what, sent, warned}: pushes not yet shown
         self.waiting_alerted = {}   # session key -> time its "waiting" alert went out
 
@@ -298,7 +299,8 @@ def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Opt
 
     One "waiting" alert per wait: a session that goes back into listen() with nothing new
     gets no second one until it speaks again or the user takes a turn. At most one
-    notification per session per throttle window, and none while the page is
+    notification per session per throttle window, except that a speak line isn't held
+    back by an alert of another kind in the window, and none while the page is
     visible. Voice lines and waits (speak, waiting) notify only in Away mode: a voice
     conversation leaves the keyboard and mouse untouched, so the Mac looks idle while the
     user is right there talking. Hook events (permission, idle_input, finished) notify in
@@ -314,7 +316,8 @@ def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Opt
     if event.get("kind") == pc.N_WAITING and _waiting_already_alerted(event, app):
         return "already alerted"
     last = _st(app).last_sent.get(session_key(event))
-    if last is not None and now - last < float(notify.get("throttle_s", 60)):
+    if last is not None and now - last < float(notify.get("throttle_s", 60)) \
+            and not _speak_after_other_alert(event, app):
         return "throttled"
     if page_visible(app):
         return "page visible"
@@ -338,6 +341,13 @@ def _waiting_already_alerted(event: Dict[str, Any], app: web.Application) -> boo
         del waiting[session_key(event)]
         return False
     return True
+
+
+def _speak_after_other_alert(event: Dict[str, Any], app: web.Application) -> bool:
+    """A speak line is what the user wants to hear about, so a "waiting" or hook alert
+    inside the window doesn't hold it back. Two speak lines are still throttled."""
+    return event.get("kind") == pc.N_SPEAK and \
+        _st(app).last_sent_kind.get(session_key(event)) != pc.N_SPEAK
 
 
 def should_notify(event: Dict[str, Any], app: web.Application, now: float) -> bool:
@@ -526,6 +536,7 @@ async def handle_event(event: Dict[str, Any], app: web.Application) -> bool:
             _expect_receipt(app, rid, what, now)
     if sent:
         _st(app).last_sent[session_key(event)] = now
+        _st(app).last_sent_kind[session_key(event)] = event.get("kind")
         if event.get("kind") == pc.N_WAITING:
             _st(app).waiting_alerted[session_key(event)] = now
     return sent

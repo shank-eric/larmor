@@ -550,6 +550,48 @@ class WaitingOnceTests(AioHTTPTestCase):
         self.assertEqual(LOG, [])
 
 
+class SpeakAfterWaitTests(AioHTTPTestCase):
+    """The 60 s throttle doesn't hold a speak line back behind a "waiting" or hook alert."""
+
+    async def get_application(self):
+        return web.Application()
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.push = MockPush()
+        await self.push.start()
+        pn.add_subscription(Receiver().subscription(self.push.url()), self.base)
+        self.bridge = make_app(self.base, away=True, conns=False)      # the default 60 s window
+
+    async def asyncTearDown(self):
+        await self.push.close()
+        await super().asyncTearDown()
+
+    async def send(self, kind, **kw):
+        return await pn.handle_event(ev(kind, **kw), self.bridge)
+
+    async def test_a_speak_line_right_after_a_wait_alert_still_alerts(self):
+        self.assertTrue(await self.send("waiting"))
+        self.assertTrue(await self.send("speak", msg_id="m2"))
+        self.assertEqual(len(self.push.requests), 2)
+
+    async def test_a_speak_line_right_after_a_hook_alert_still_alerts(self):
+        self.assertTrue(await self.send("permission", msg_id=None))
+        self.assertTrue(await self.send("speak", msg_id="m2"))
+
+    async def test_two_speak_lines_in_the_window_alert_once(self):
+        self.assertTrue(await self.send("speak", msg_id="m1"))
+        self.assertFalse(await self.send("speak", msg_id="m2"))
+        self.assertEqual(len(self.push.requests), 1)
+
+    async def test_a_wait_right_after_a_speak_alert_is_still_throttled(self):
+        await self.send("speak", msg_id="m1")
+        self.assertFalse(await self.send("waiting"))
+
+
 class PushTlsTests(unittest.TestCase):
     def test_push_tls_verifies_against_a_loaded_ca_bundle(self):
         # python.org's Python has no CA bundle of its own, so the default context

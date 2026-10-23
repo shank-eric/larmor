@@ -15,3 +15,4 @@ parakeet-mlx==0.5.2
 sentencepiece==0.2.2
 transformers==5.19.0
 cryptography==50.0.2   # phone bridge: Web Push encryption and VAPID signing
+certifi==2026.10.23    # phone bridge: CA bundle for the push service (python.org's Python has none)

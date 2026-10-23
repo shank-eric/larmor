@@ -166,6 +166,7 @@ def make_app(base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/vapid", phone_notify.vapid_handler)    # C: the page's push key
+    app.router.add_post("/push-receipt", phone_notify.receipt_handler)   # C: shown by the phone
     app.router.add_static("/", str(PHONE_DIR), show_index=False)
     app.on_startup.append(phone_replies.start)
     app.on_startup.append(phone_notify.start)

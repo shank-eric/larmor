@@ -8,13 +8,20 @@ whether to send: page-visible gate, Mac-idle gate (skipped in Away mode), a
 throttle of one notification per session per window, and a per-session tag so a
 new notification replaces the old one.
 
+Every push and its outcome goes to stdout, which the menu bar sends to
+~/.larmor/phone.log, and so does every event skipped while Away is on. Each push
+carries a receipt id (rid) inside the encrypted payload; the service worker posts
+it back to /push-receipt when it shows the notification, so phone.log records
+"shown" for pushes that reached the phone, and "no receipt" for ones that did not
+within RECEIPT_WAIT_S.
+
 Web Push is built here with `cryptography` only, no pywebpush:
   * VAPID (RFC 8292): an ES256 JWT in the Authorization header.
   * Message encryption (RFC 8291) with the aes128gcm content coding (RFC 8188):
     ECDH with the subscription's p256dh key, HKDF with its auth secret, one
     4096-byte record.
 
-Python 3.9 compatible. Stdlib, aiohttp and cryptography only. No imports of
+Python 3.9 compatible. Stdlib, aiohttp, cryptography and certifi only. No imports of
 larmor_ear or larmor_server.
 """
 from __future__ import annotations
@@ -24,6 +31,7 @@ import base64
 import json
 import os
 import re
+import ssl
 import struct
 import subprocess
 import time
@@ -42,6 +50,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import phone_contracts as pc
 
+try:
+    import certifi
+except ImportError:           # requests pins it, so .venv-app always has it
+    certifi = None
+
 TAIL_POLL_S = 0.5
 PUSH_TTL_S = 600                  # how long the push service holds a push for an offline phone
 PUSH_TIMEOUT_S = 10.0
@@ -54,9 +67,16 @@ MAX_SUBSCRIPTIONS = 10
 STALE_EVENT_S = 300               # an event older than this (bridge was down) is not sent
 VAPID_EXP_S = 12 * 3600
 DEFAULT_VAPID_SUB = "https://localhost"
+RECEIPT_WAIT_S = 120              # a push not shown by then is logged as "no receipt"
+MAX_PENDING_RECEIPTS = 200
 
 # Tests set this so a local mock endpoint can be http. Real subscriptions are https.
 ALLOW_INSECURE_ENDPOINTS = False
+
+
+def log(*parts: Any) -> None:
+    """One line on stdout, which the menu bar sends to ~/.larmor/phone.log."""
+    print(time.strftime("%H:%M:%S"), "[phone]", *parts, flush=True)
 
 
 # ------------------------------------------------------------ encoding ----
@@ -244,6 +264,7 @@ class _Notify:
     def __init__(self) -> None:
         self.task = None
         self.last_sent = {}         # session key -> time of the last push
+        self.pending = {}           # rid -> {what, sent, warned}: pushes not yet shown
 
 
 _STATES = weakref.WeakKeyDictionary()
@@ -266,26 +287,33 @@ def tag_for(event: Dict[str, Any]) -> str:
     return "larmor-" + (re.sub(r"[^A-Za-z0-9_-]", "", key)[:40] or "session")
 
 
-def should_notify(event: Dict[str, Any], app: web.Application, now: float) -> bool:
-    """At most one notification per session per throttle window, none while the page is
+def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Optional[str]:
+    """Why this event gets no notification ("kind", "stale", "throttled", "page visible",
+    "mac active"), or None to send it.
+
+    At most one notification per session per throttle window, none while the page is
     visible, none while the Mac is active unless Away mode is on. Away skips the idle
     check, never the visible check. An unknown idle time (ioreg failed) counts as idle,
     so a broken probe makes alerts noisier, not silent."""
     notify = app["config"].get("notify", {})
     if event.get("kind") not in pc.NOTIFY_KINDS:
-        return False
+        return "kind"
     wall = event.get("wall")
     if isinstance(wall, (int, float)) and now - wall > STALE_EVENT_S:
-        return False
+        return "stale"
     last = _st(app).last_sent.get(session_key(event))
     if last is not None and now - last < float(notify.get("throttle_s", 60)):
-        return False
+        return "throttled"
     if page_visible(app):
-        return False
+        return "page visible"
     if pc.read_away(app["base"]).get("on"):
-        return True
+        return None
     idle = mac_idle_seconds()
-    return idle is None or idle > float(notify.get("mac_idle_s", 120))
+    return None if idle is None or idle > float(notify.get("mac_idle_s", 120)) else "mac active"
+
+
+def should_notify(event: Dict[str, Any], app: web.Application, now: float) -> bool:
+    return block_reason(event, app, now) is None
 
 
 # -------------------------------------------------------------- payload ----
@@ -315,14 +343,33 @@ def build_payload(event: Dict[str, Any], config: Dict[str, Any],
 
 
 # --------------------------------------------------------------- sender ----
+_PUSH_SSL = None
+
+
+def push_ssl_context() -> ssl.SSLContext:
+    """TLS for the push service, verified against certifi's CA bundle. python.org's Python
+    has no CA bundle until its Install Certificates step runs, and without one every push
+    fails with CERTIFICATE_VERIFY_FAILED before it reaches the push service."""
+    global _PUSH_SSL
+    if _PUSH_SSL is None:
+        _PUSH_SSL = ssl.create_default_context(cafile=certifi.where() if certifi else None)
+    return _PUSH_SSL
+
+
+def _error_detail(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return "%s: %s" % (type(exc).__name__, text[:200]) if text else type(exc).__name__
+
+
 async def _deliver(subscription: Dict[str, Any], payload: Dict[str, Any],
                    base: Optional[Any], config: Optional[Dict[str, Any]],
-                   timeout_s: float) -> str:
-    """One push. Returns "sent" (2xx), "gone" (404 or 410, or 403 when the subscription was
-    made with another VAPID key, so it can never be reached) or "failed"."""
+                   timeout_s: float) -> Tuple[str, str]:
+    """One push. Returns the result and a detail for the log. The result is "sent" (2xx),
+    "gone" (404 or 410, or 403 when the subscription was made with another VAPID key, so it
+    can never be reached) or "failed"."""
     clean = _valid_subscription(subscription)
     if clean is None:
-        return "gone"
+        return "gone", "bad subscription"
     sub = (config or {}).get("vapid_sub") or DEFAULT_VAPID_SUB
     body = encrypt_payload(json.dumps(payload, separators=(",", ":")).encode("utf-8"),
                            b64url_decode(clean["keys"]["p256dh"]),
@@ -332,43 +379,121 @@ async def _deliver(subscription: Dict[str, Any], payload: Dict[str, Any],
                "TTL": str(PUSH_TTL_S), "Urgency": "high"}
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as http:
-            async with http.post(clean["endpoint"], data=body, headers=headers) as resp:
+            async with http.post(clean["endpoint"], data=body, headers=headers,
+                                 ssl=push_ssl_context()) as resp:
+                text = " ".join((await resp.text()).split())[:200]
+                detail = ("HTTP %d %s" % (resp.status, text)).strip()
                 if resp.status in (404, 410):
-                    return "gone"
-                if resp.status == 403 and "credentials" in (await resp.text()).lower():
-                    return "gone"
-                return "sent" if 200 <= resp.status < 300 else "failed"
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-        return "failed"
+                    return "gone", detail
+                if resp.status == 403 and "credentials" in text.lower():
+                    return "gone", detail
+                return ("sent" if 200 <= resp.status < 300 else "failed"), detail
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        return "failed", _error_detail(exc)
+
+
+async def deliver(subscription: Dict[str, Any], payload: Dict[str, Any],
+                  base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None,
+                  timeout_s: float = PUSH_TIMEOUT_S) -> Tuple[str, str]:
+    """Send one Web Push with VAPID, Urgency: high and a TTL, and return (result, detail)
+    as _deliver does. A gone subscription (the phone unsubscribed) is dropped. A timeout
+    or other failure keeps it."""
+    result, detail = await _deliver(subscription, payload, base, config, timeout_s)
+    if result == "gone" and isinstance(subscription, dict) and subscription.get("endpoint"):
+        drop_subscription(subscription["endpoint"], base)
+    return result, detail
 
 
 async def send_push(subscription: Dict[str, Any], payload: Dict[str, Any],
                     base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None,
                     timeout_s: float = PUSH_TIMEOUT_S) -> bool:
-    """Send one Web Push with VAPID, Urgency: high and a TTL. True on 2xx (the push
-    service answers 201). A 404 or 410 means the phone unsubscribed, so the subscription
-    is dropped. A timeout or other failure keeps it."""
-    result = await _deliver(subscription, payload, base, config, timeout_s)
-    if result == "gone" and isinstance(subscription, dict) and subscription.get("endpoint"):
-        drop_subscription(subscription["endpoint"], base)
+    """deliver(), as True on 2xx (the push service answers 201)."""
+    result, _ = await deliver(subscription, payload, base, config, timeout_s)
     return result == "sent"
 
 
+# ------------------------------------------------------------- receipts ----
+def describe(event: Dict[str, Any]) -> str:
+    """The event as the log names it: kind, msg_id when there is one, and project."""
+    parts = [str(event.get("kind"))]
+    if event.get("msg_id"):
+        parts.append(str(event["msg_id"]))
+    if event.get("project"):
+        parts.append("(%s)" % event["project"])
+    return " ".join(parts)
+
+
+def _expect_receipt(app: web.Application, rid: str, what: str, now: float) -> None:
+    pending = _st(app).pending
+    pending[rid] = {"what": what, "sent": now, "warned": False}
+    while len(pending) > MAX_PENDING_RECEIPTS:
+        pending.pop(next(iter(pending)))
+
+
+def check_receipts(app: web.Application, now: float) -> None:
+    """Log "no receipt" once for a push not shown within RECEIPT_WAIT_S, and forget pushes
+    older than the push service would hold them."""
+    pending = _st(app).pending
+    for rid, entry in list(pending.items()):
+        age = now - entry["sent"]
+        if age > PUSH_TTL_S:
+            del pending[rid]
+        elif age > RECEIPT_WAIT_S and not entry["warned"]:
+            entry["warned"] = True
+            log("no receipt", entry["what"], "after %ds" % RECEIPT_WAIT_S, "rid=" + rid,
+                "(not shown yet, or the phone can't reach this Mac)")
+
+
+async def receipt_handler(request: web.Request) -> web.StreamResponse:
+    """POST /push-receipt {rid}: the service worker showed the notification for that push.
+    Only rids this bridge sent count. The rid travels inside the encrypted payload, so
+    nothing but the phone can make a receipt."""
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.Response(status=400)
+    rid = data.get("rid") if isinstance(data, dict) else None
+    entry = _st(request.app).pending.pop(rid, None) if isinstance(rid, str) else None
+    if entry is None:
+        return web.Response(status=404)
+    log("shown", entry["what"], "after %.1fs" % (time.time() - entry["sent"]), "rid=" + rid)
+    return web.Response(status=204)
+
+
+def _log_skip(event: Dict[str, Any], reason: str, app: web.Application) -> None:
+    """Log a skipped event while Away is on, where a silent skip looks like a lost push.
+    Unknown kinds and throttled waits (one every few seconds) are left out."""
+    if reason == "kind" or (reason == "throttled" and event.get("kind") == pc.N_WAITING):
+        return
+    if pc.read_away(app["base"]).get("on"):
+        log("skip", describe(event), reason)
+
+
 async def handle_event(event: Dict[str, Any], app: web.Application) -> bool:
-    """Chain the gates, the payload and the sender for every stored subscription.
+    """Chain the gates, the payload and the sender for every stored subscription, logging
+    each push's outcome. Each push gets its own rid in the payload, for the receipt.
     Returns True when at least one push was accepted, and starts the throttle window."""
     now = time.time()
-    if not should_notify(event, app, now):
+    reason = block_reason(event, app, now)
+    if reason is not None:
+        _log_skip(event, reason, app)
         return False
     base = app["base"]
     subs = subscriptions(base)
     if not subs:
+        log("skip", describe(event), "no push subscription (open the page on the phone)")
         return False
     payload = build_payload(event, app["config"], base)
+    what = describe(event)
     sent = False
     for sub in subs:
-        if await send_push(sub, payload, base, app["config"]):
+        rid = b64url(os.urandom(9))
+        result, detail = await deliver(sub, dict(payload, rid=rid), base, app["config"])
+        log("push", what, "to", urlparse(str(sub.get("endpoint"))).netloc, result, detail,
+            "rid=" + rid)
+        if result == "sent":
             sent = True
+            _expect_receipt(app, rid, what, now)
     if sent:
         _st(app).last_sent[session_key(event)] = now
     return sent
@@ -416,14 +541,17 @@ async def _tail(app: web.Application) -> None:
             events, offset = read_new_events(path, offset)
             for event in events:
                 await handle_event(event, app)
+            check_receipts(app, time.time())
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001  one bad event must not stop the tail
-            pass
+        except Exception as exc:  # noqa: BLE001  one bad event must not stop the tail
+            log("notify error", _error_detail(exc))
 
 
 async def start(app: web.Application) -> None:
     """Start the task that tails notify.jsonl and passes each new event to handle_event."""
+    log("notify ready:", len(subscriptions(app["base"])), "push subscription(s), CA bundle",
+        certifi.where() if certifi else "missing (pushes may fail TLS)")
     _st(app).task = asyncio.ensure_future(_tail(app))
 
 

@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import os
+import ssl
 import stat
 import subprocess
 import sys
@@ -36,6 +37,8 @@ import phone_replies  # noqa: E402
 
 phone_replies.ENGINE = "http://127.0.0.1:9"      # the state watcher never reaches the real engine
 pn.ALLOW_INSECURE_ENDPOINTS = True               # the mock push endpoint is plain http on loopback
+LOG = []                                         # phone.log lines, kept here instead of stdout
+pn.log = lambda *parts: LOG.append(" ".join(str(p) for p in parts))
 HOOK = ROOT / "hooks" / "larmor_notify_hook.py"
 
 
@@ -279,6 +282,21 @@ class GateTests(TempBase):
         self.assertFalse(pn.should_notify(bad, app, time.time()))
         self.assertFalse(pn.should_notify(ev(wall=time.time() - 3600), app, time.time()))
 
+    def test_block_reason_names_the_gate(self):
+        bad = ev()
+        bad["kind"] = "nonsense"
+        app = make_app(self.base)
+        self.assertEqual(pn.block_reason(bad, app, time.time()), "kind")
+        self.assertEqual(pn.block_reason(ev(wall=time.time() - 3600), app, time.time()), "stale")
+        with self.idle(5.0):
+            self.assertEqual(pn.block_reason(ev(), app, time.time()), "mac active")
+        pn._st(app).last_sent["s1"] = time.time()
+        self.assertEqual(pn.block_reason(ev(), app, time.time()), "throttled")
+        app = make_app(self.base, away=True, visible=True)
+        self.assertEqual(pn.block_reason(ev(), app, time.time()), "page visible")
+        app = make_app(self.base, away=True, visible=False, conns=False)
+        self.assertIsNone(pn.block_reason(ev(), app, time.time()))
+
 
 class IoregTests(unittest.TestCase):
     SAMPLE = '''+-o IOHIDSystem  <class IOHIDSystem>
@@ -447,6 +465,49 @@ class SenderTests(AioHTTPTestCase):
         sub = self.rx.subscription("http://127.0.0.1:9/push/x")
         self.assertFalse(await pn.send_push(sub, {"kind": "waiting"}, self.base, timeout_s=1.0))
 
+    async def test_deliver_reports_the_status_or_the_error_for_the_log(self):
+        self.assertEqual(await pn.deliver(self.sub(), {"kind": "waiting"}, self.base), ("sent", "HTTP 201"))
+        self.push.status = 500
+        self.assertEqual(await pn.deliver(self.sub(), {"kind": "waiting"}, self.base), ("failed", "HTTP 500"))
+        sub = self.rx.subscription("http://127.0.0.1:9/push/x")
+        result, detail = await pn.deliver(sub, {"kind": "waiting"}, self.base, timeout_s=1.0)
+        self.assertEqual(result, "failed")
+        self.assertTrue(detail.startswith("ClientConnectorError"), detail)
+
+
+class PushTlsTests(unittest.TestCase):
+    def test_push_tls_verifies_against_a_loaded_ca_bundle(self):
+        # python.org's Python has no CA bundle of its own, so the default context
+        # failed every push with CERTIFICATE_VERIFY_FAILED.
+        ctx = pn.push_ssl_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(ctx.cert_store_stats()["x509_ca"], 100)
+
+
+class ReceiptTests(TempBase):
+    def test_missing_receipt_is_logged_once_and_forgotten_after_the_push_ttl(self):
+        app = make_app(self.base)
+        pn._expect_receipt(app, "r1", "speak m1 (ClariFi)", 1000.0)
+        del LOG[:]
+        pn.check_receipts(app, 1000.0 + pn.RECEIPT_WAIT_S - 1)
+        self.assertEqual(LOG, [])
+        pn.check_receipts(app, 1000.0 + pn.RECEIPT_WAIT_S + 1)
+        pn.check_receipts(app, 1000.0 + pn.RECEIPT_WAIT_S + 2)
+        self.assertEqual(len(LOG), 1)
+        self.assertTrue(LOG[0].startswith("no receipt speak m1 (ClariFi)"), LOG[0])
+        self.assertIn("r1", pn._st(app).pending)                # a late receipt still counts
+        pn.check_receipts(app, 1000.0 + pn.PUSH_TTL_S + 1)
+        self.assertEqual(pn._st(app).pending, {})
+
+    def test_pending_receipts_are_capped(self):
+        app = make_app(self.base)
+        for i in range(pn.MAX_PENDING_RECEIPTS + 5):
+            pn._expect_receipt(app, "r%d" % i, "waiting", 1000.0)
+        pending = pn._st(app).pending
+        self.assertEqual(len(pending), pn.MAX_PENDING_RECEIPTS)
+        self.assertNotIn("r0", pending)
+
 
 class FlowTests(AioHTTPTestCase):
     """The bridge end to end: notify.jsonl tail, gates, send, and the page's WS messages."""
@@ -524,6 +585,42 @@ class FlowTests(AioHTTPTestCase):
         data = json.loads(self.rx.decrypt(self.push.requests[0]["body"]))
         self.assertEqual((data["msg_id"], data["project"], data["kind"]), ("m2", "ClariFi", "waiting"))
         self.assertNotIn("text", data)
+
+    async def test_push_is_logged_and_the_phones_receipt_marks_it_shown_once(self):
+        pn.add_subscription(self.rx.subscription(self.push.url()), self.base)
+        pc.write_json(pc.away_path(self.base), pc.away_record(True))
+        await self.settle()
+        del LOG[:]
+        self.write_event(kind="speak", msg_id="m2")
+        await self.settle()
+        data = json.loads(self.rx.decrypt(self.push.requests[0]["body"]))
+        rid = data["rid"]
+        self.assertEqual(LOG, ["push speak m2 (ClariFi) to 127.0.0.1:%d sent HTTP 201 rid=%s"
+                               % (self.push.server.port, rid)])
+        resp = await self.client.post("/push-receipt", json={"rid": rid})
+        self.assertEqual(resp.status, 204)
+        self.assertTrue(LOG[1].startswith("shown speak m2 (ClariFi) after "), LOG[1])
+        self.assertEqual((await self.client.post("/push-receipt", json={"rid": rid})).status, 404)
+        self.assertEqual((await self.client.post("/push-receipt", json={"rid": "forged"})).status, 404)
+        self.assertEqual((await self.client.post("/push-receipt", data="not json")).status, 400)
+        self.assertEqual(len(LOG), 2)
+
+    async def test_failed_push_and_skips_while_away_are_logged(self):
+        pn.add_subscription(self.rx.subscription(self.push.url()), self.base)
+        pc.write_json(pc.away_path(self.base), pc.away_record(True))
+        self.push.status = 500
+        await self.settle()
+        del LOG[:]
+        self.write_event(kind="speak", msg_id="m2")
+        await self.settle()
+        self.assertTrue(LOG[0].startswith("push speak m2 (ClariFi) to "), LOG)
+        self.assertIn(" failed HTTP 500 ", LOG[0])
+        ws = await self.connect()
+        await ws.send_str(pc.encode_msg(pc.C_VISIBLE, on=True))
+        await self.settle(0.1)
+        self.write_event(kind="speak", msg_id="m3")
+        await self.settle()
+        self.assertEqual(LOG[1:], ["skip speak m3 (ClariFi) page visible"])
 
     async def test_visible_page_gets_no_push(self):
         ws = await self.connect()

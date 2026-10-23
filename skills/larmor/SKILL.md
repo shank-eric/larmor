@@ -91,6 +91,34 @@ returned by `listen()` again.
 
 This is one more reason to narrate long work: every progress beat is also a chance to hear them.
 
+## When the user pauses voice
+
+The user can pause voice from the menu bar (say, to talk to someone in the room). While it's
+paused, `speak()` says **voice paused by user** and plays nothing, and `listen()` returns
+**(voice paused by user)** at once. Then reply in text, keep working, and don't keep calling
+`listen()`; the Stop hook lets your turn end. Pick voice up again when a `speak()` goes through,
+or when they type "voice on": call `start_voice()` (it ends the pause), then `speak()` and `listen()`.
+
+After a long pause the speech models unload to save memory, so for a few seconds after resuming
+`speak()`, `listen()` and `start_voice()` say **voice loading**. Reply in text and try again shortly.
+
+## When the user steps away with their phone
+
+With a paired phone (Larmor's phone bridge), the conversation can follow the user out of the
+room. When they say they're stepping away ("I'm heading downstairs, talk to me on my phone"),
+speak a one-line confirmation first, then call `set_away(true)`. From then on every `speak()`
+line goes to the phone. If the phone page isn't open, `speak()` says so: the line is saved and
+they get a notification, so carry on as usual.
+
+**Only the user saying they're back ends Away mode.** "I'm back", "back at my desk", "I'm home":
+call `set_away(false)`, then speak a short welcome back, which plays on the Mac. Don't end it
+just because a turn arrived. The Mac's mic still hears the room while they're away (the TV,
+other people), and those lines reach `listen()` like any other. If a turn while away doesn't
+fit the conversation, treat it as the room, not the user: don't answer it, just `listen()` again.
+
+The phone has its own "I'm back" button. If they use it, nothing tells you; your next lines
+simply play on the Mac.
+
 ## Interruptions
 
 If `listen` returns something that contradicts or redirects your current work — "stop", "no, the

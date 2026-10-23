@@ -1,0 +1,14 @@
+{
+  "name": "Larmor",
+  "short_name": "Larmor",
+  "description": "Talk to Claude by voice from your phone",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#111111",
+  "theme_color": "#111111",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

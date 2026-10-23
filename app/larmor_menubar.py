@@ -18,18 +18,25 @@ from pathlib import Path
 
 import rumps
 
+from phone_bridge import PhoneBridge
+
 HERE = Path(__file__).resolve().parent.parent
 PORT = int(os.getenv("LARMOR_ENGINE_PORT", "8160"))
 HEALTH = f"http://127.0.0.1:{PORT}/health"
 HOME = Path.home() / ".larmor"
 ENGINE_LOG = HOME / "engine.log"
+# "Pause voice": while this file exists the ear releases the mic (stops its audio helper)
+# and says nothing, and the agent is told to reply in text. The ear, MCP server, engine
+# and Stop hook all read it.
+PAUSED = HOME / "paused"
 # Only ever used when the user presses Send in "Send feedback…"
 SIGNUP_URL = os.getenv("LARMOR_SIGNUP_URL", "https://2htivf76db7g5cbqk2zaq4r25a0vcnxj.lambda-url.ap-south-1.on.aws/")
 
 # SF Symbols, drawn as template images so they follow light/dark menu bars.
 # Not a record dot: a mic app showing one reads as "always recording".
 SYMBOL = {"ready": "waveform", "downloading": "arrow.down.circle", "loading": "ellipsis.circle",
-          "starting": "ellipsis.circle", "stopped": "waveform.slash", "error": "exclamationmark.triangle"}
+          "starting": "ellipsis.circle", "stopped": "waveform.slash", "error": "exclamationmark.triangle",
+          "paused": "mic.slash"}
 
 
 def fetch_health():
@@ -52,6 +59,8 @@ def describe(h, running: bool) -> str:
         return f"Downloading models… {have / 1000:.1f} GB"
     if st == "loading":
         return "Loading models…"
+    if st == "unloaded":
+        return "Voice paused — models unloaded to save memory"
     if st == "ready":
         return "Ready — type /larmor in your agent"
     if st == "error":
@@ -116,7 +125,10 @@ class App(rumps.App):
         self.engine = Engine()
         self.status = rumps.MenuItem("Starting engine…")
         self.toggle = rumps.MenuItem("Stop engine", callback=self.on_toggle)
-        self.menu = [self.status, None, self.toggle,
+        self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
+        self.bridge = PhoneBridge()
+        self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
+        self.menu = [self.status, None, self.pause, self.toggle, self.bridge_item,
                      rumps.MenuItem("Send feedback…", callback=self.on_feedback),
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
@@ -128,14 +140,23 @@ class App(rumps.App):
         self.engine.tick()
         h = fetch_health()
         st = (h or {}).get("state") or ("starting" if self.engine.wanted else "stopped")
-        self.set_symbol(SYMBOL.get(st, SYMBOL["starting"]))
+        paused = PAUSED.exists()
+        self.set_symbol(SYMBOL["paused"] if paused else SYMBOL.get(st, SYMBOL["starting"]))
         self.title = f" {int(h['progress'] * 100)}%" if st == "downloading" and h.get("total_mb") else ""
         self.status.title = describe(h, self.engine.wanted)
+        if paused and st == "ready":
+            self.status.title = "Voice paused — microphone released"
+        self.pause.title = "Resume voice" if paused else "Pause voice"
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
+        self.bridge_item.title = "Stop phone bridge" if self.bridge.running else "Start phone bridge"
         ready = st == "ready"
-        if ready and self.was_ready is False:          # only after we watched it get ready
-            rumps.notification("Larmor", "Ready", "Voice mode is ready. Type /larmor in your agent.")
-        self.was_ready = ready
+        just_ready = ready and self.was_ready is False  # only after we watched it get ready
+        self.was_ready = ready                         # before notifying: a failure must not repeat
+        if just_ready:
+            try:
+                rumps.notification("Larmor", "Ready", "Voice mode is ready. Type /larmor in your agent.")
+            except RuntimeError as e:                  # no Info.plist next to the venv's python
+                print(f"ready notification failed: {e}", file=sys.stderr, flush=True)
 
     def set_symbol(self, name: str):
         if name == self.symbol:
@@ -154,6 +175,24 @@ class App(rumps.App):
             self.engine.stop()
         else:
             self.engine.start()
+        self.refresh()
+
+    def on_pause(self, _):
+        """Takes effect within about 40 ms: the ear watches the file and stops or reopens the mic."""
+        if PAUSED.exists():
+            PAUSED.unlink(missing_ok=True)
+        else:
+            HOME.mkdir(exist_ok=True)
+            PAUSED.touch()
+        self.refresh()
+
+    def on_bridge(self, _):
+        """Starts or stops larmor_phone.py, the bridge the phone page talks to. It is not
+        restarted if it exits, and not started at login."""
+        if self.bridge.running:
+            self.bridge.stop()
+        else:
+            self.bridge.start()
         self.refresh()
 
     def on_feedback(self, _):
@@ -183,6 +222,8 @@ class App(rumps.App):
 
     def on_quit(self, _):
         self.engine.stop()
+        if self.bridge.ours:                           # one started by hand keeps running
+            self.bridge.stop()
         rumps.quit_application()
 
 

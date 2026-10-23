@@ -7,6 +7,9 @@ conversation continues) or end_voice() (it's over). The state is binary, so the
 hook is too: no grace periods or block caps, which only ever went quiet exactly
 when they were needed.
 
+While the user has voice paused (menu bar: ~/.larmor/paused exists) the agent is
+replying in text, so a turn may end without listen().
+
 Scoped to one session: the claim hook records which session called start_voice,
 and only that session is held to it. Other sessions on the same machine are left
 alone.
@@ -20,6 +23,7 @@ import os
 import sys
 
 SESSION = os.path.expanduser("~/.larmor/session")
+PAUSED = os.path.expanduser("~/.larmor/paused")
 
 
 def main() -> int:
@@ -35,6 +39,8 @@ def main() -> int:
     owner = session.get("session_id")
     if not owner or payload.get("session_id") != owner:
         return 0                       # voice mode belongs to another session (or is unclaimed)
+    if os.path.exists(PAUSED):
+        return 0                       # the user paused voice: they're reading text, not waiting to talk
     print("Voice mode is ON and you are ending your turn. The user is waiting "
           "and cannot reach you. Call the larmor listen tool now. If the "
           "conversation is genuinely over, call end_voice first.",

@@ -1,0 +1,271 @@
+"""MCP server side of replies: speak() statuses in spoken.jsonl and its away notes, and
+set_away(). Larmor's Python 3.12 only (the server needs mcp, the ear numpy).
+
+speak() runs for real against the real ear Control and Mouth, with fake sinks for the
+Mac and the phone and a fake engine, so the whole status sequence is the real one. The
+server module is imported with HOME pointed at a temp dir, so ~/.larmor is never touched.
+"""
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+sys.path.insert(0, str(HERE))
+
+_HOME_DIR = tempfile.mkdtemp(prefix="larmor-server-test-")
+_saved_home = os.environ.get("HOME")
+os.environ["HOME"] = _HOME_DIR              # larmor_server reads ~/.larmor at import
+try:
+    import larmor_ear as ear
+    import larmor_server as srv
+except Exception as exc:  # noqa: BLE001
+    srv = ear = None
+    SKIP = "needs Larmor's Python 3.12 with mcp: %s" % exc
+else:
+    SKIP = ""
+finally:
+    os.environ["HOME"] = _saved_home or ""
+
+import phone_contracts as pc  # noqa: E402
+from fake_engine import FakeEngine, ThreadedEngine  # noqa: E402
+from test_ear_replies import FakeAudio, FakePhone, FakeSink  # noqa: E402
+
+
+def tearDownModule():
+    shutil.rmtree(_HOME_DIR, ignore_errors=True)
+
+
+class FakeProc:
+    def poll(self):
+        return None
+
+
+@unittest.skipIf(srv is None, SKIP)
+class SpeakTests(unittest.TestCase):
+    def setUp(self):
+        self.home = srv.HOME
+        self.assertTrue(str(self.home).startswith(_HOME_DIR))
+        for p in self.home.iterdir():
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        srv.TURNS.touch()
+        srv._state.update(cursor=None, buffered=[], was_away=False)
+        self.engine = FakeEngine(seconds=0.3)
+        self.engine_srv = ThreadedEngine(self.engine)
+        self.addCleanup(self.engine_srv.close)
+        saved = (srv.ENGINE, srv._ear["proc"], ear.ENGINE, ear.PAUSED, ear.OUT, ear.ROUTER,
+                 ear.Control.mouth, ear.Control.audio)
+        self.addCleanup(self._restore, saved)
+        srv.ENGINE = ear.ENGINE = self.engine_srv.url
+        ear.PAUSED, ear.OUT = srv.PAUSED, srv.TURNS
+        srv._ear["proc"] = FakeProc()
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER, "session_id": "s1",
+                                    "project": "ClariFi", "last_listen": time.time()})
+        # the real ear's Control and Mouth, playing into fake sinks
+        self.audio, self.phone = FakeAudio(), FakePhone(connected=False)
+        self.mac = FakeSink(rate=24000, phone=False)       # records what the Mac would play
+        self.audio.ref_rate, self.audio.play, self.audio.flush = 24000, self.mac.play, self.mac.flush
+        self.mouth = ear.Mouth(self.audio, self.home)
+        ear.Control.mouth, ear.Control.audio = self.mouth, self.audio
+        ear.ROUTER = ear.Router(self.audio, self.phone, self.home)
+        self.ear_srv = ThreadingHTTPServer(("127.0.0.1", 0), ear.Control)
+        threading.Thread(target=self.ear_srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.ear_srv.server_close)
+        self.addCleanup(self.ear_srv.shutdown)
+        pc.write_json(srv.EAR_INFO, {"port": self.ear_srv.server_address[1], "pid": 1})
+
+    @staticmethod
+    def _restore(saved):
+        (srv.ENGINE, srv._ear["proc"], ear.ENGINE, ear.PAUSED, ear.OUT, ear.ROUTER,
+         ear.Control.mouth, ear.Control.audio) = saved
+
+    def statuses(self):
+        recs = pc.read_jsonl(pc.spoken_log_path(self.home))
+        return [(r["id"], r["status"]) for r in recs], recs
+
+    def wait_status(self, status, timeout=10.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            seq, recs = self.statuses()
+            if seq and seq[-1][1] == status:
+                return seq, recs
+            time.sleep(0.02)
+        self.fail("no %s in %r" % (status, self.statuses()[0]))
+
+    def away(self, on=True):
+        if on:
+            pc.write_json(pc.away_path(self.home), pc.away_record(True))
+        else:
+            pc.away_path(self.home).unlink()
+        time.sleep(0.12)
+
+    def test_spoken_sequence(self):
+        out = srv.speak("Hello there. All done.")
+        self.assertTrue(out.startswith("queued"), out)
+        self.assertNotIn("away", out)
+        seq, recs = self.wait_status(pc.ST_SPOKEN)
+        msg_id = seq[0][0]
+        self.assertEqual(seq, [(msg_id, pc.ST_QUEUED), (msg_id, pc.ST_SPOKEN)])
+        self.assertEqual(recs[0]["wall"], recs[1]["wall"])
+        self.assertEqual((recs[1]["session_id"], recs[1]["project"]), ("s1", "ClariFi"))
+        self.assertEqual((recs[1]["audio"], recs[1]["complete"]), (msg_id + ".pcm", True))
+        self.assertGreater(self.mac.samples(), 0)
+
+    def test_cut_off_sequence(self):
+        self.engine.seconds, self.engine.pace_s = 1.0, 0.05
+        srv.speak("A long line that gets cut off.")
+        time.sleep(0.3)
+        self.mouth.stop()
+        seq, recs = self.wait_status(pc.ST_CUT_OFF)
+        self.assertEqual([s for _, s in seq], [pc.ST_QUEUED, pc.ST_CUT_OFF])
+        self.assertFalse(recs[-1]["complete"])
+
+    def test_paused_and_loading_are_recorded_not_spoken(self):
+        srv.PAUSED.write_text("")
+        self.assertEqual(srv.speak("Hi."), srv.PAUSED_NOTE)
+        srv.PAUSED.unlink()
+        self.engine.state = "loading"
+        self.assertIn("voice loading", srv.speak("Hi again."))
+        seq, _ = self.statuses()
+        self.assertEqual([s for _, s in seq], [pc.ST_NOT_SPOKEN_PAUSED, pc.ST_NOT_SPOKEN_LOADING])
+        self.assertNotEqual(seq[0][0], seq[1][0])
+
+    def test_away_with_the_phone_disconnected(self):
+        self.away()
+        self.audio.state = "away"                 # the ear released the Mac audio
+        out = srv.speak("Are you there?")
+        self.assertTrue(out.startswith(srv.AWAY_NOT_CONNECTED_NOTE), out)
+        seq, _ = self.statuses()
+        self.assertEqual([s for _, s in seq], [pc.ST_QUEUED, pc.ST_NOT_SPOKEN_AWAY])
+        self.assertEqual(self.mac.samples(), 0)
+
+    def test_away_with_a_hidden_phone_page_saves_notifies_and_plays_nothing(self):
+        # The bridge reports a hidden (locked) page as "not connected", so the ear refuses.
+        self.away()
+        self.audio.state = "away"
+        self.phone.connected = False
+        out = srv.speak("Are you still there?")
+        self.assertTrue(out.startswith(srv.AWAY_NOT_CONNECTED_NOTE), out)
+        seq, _ = self.statuses()
+        self.assertEqual([s for _, s in seq], [pc.ST_QUEUED, pc.ST_NOT_SPOKEN_AWAY])
+        self.assertEqual((self.phone.samples(), self.mac.samples()), (0, 0))
+        events = pc.read_jsonl(pc.notify_log_path(self.home))
+        self.assertEqual(events[-1]["kind"], "speak")
+        self.assertEqual(events[-1]["msg_id"], seq[0][0])
+
+    def test_away_with_the_phone_connected(self):
+        self.away()
+        self.audio.state = "away"
+        self.phone.connected = True
+        out = srv.speak("On your phone now.")
+        self.assertIn("; " + srv.AWAY_SENT_NOTE, out)
+        self.wait_status(pc.ST_SPOKEN)
+        self.assertGreater(self.phone.samples(), 0)
+        self.assertEqual(self.mac.samples(), 0)
+
+    def test_reply_where_asked_has_no_away_note(self):
+        self.phone.connected = True
+        ear.emit({"type": "turn", "channel": "phone", "text": "hi", "wall_clock": 1.0})
+        out = srv.speak("Back to you.")
+        self.assertNotIn("away", out)
+        self.wait_status(pc.ST_SPOKEN)
+        self.assertGreater(self.phone.samples(), 0)
+
+    def test_set_away_refuses_without_a_paired_phone(self):
+        self.assertEqual(srv.set_away(True), srv.AWAY_UNPAIRED_NOTE)
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_set_away_waits_for_the_line_then_switches_and_back(self):
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        self.phone.connected = True
+        self.engine.seconds = 0.8
+        srv.speak("Okay, I'll talk to you on your phone.")
+        time.sleep(0.1)
+        out = srv.set_away(True)
+        self.assertIn("away mode ON", out)
+        self.assertNotIn("isn't connected", out)
+        seq, _ = self.statuses()
+        self.assertEqual(seq[-1][1], pc.ST_SPOKEN, "the confirmation finished before the switch")
+        self.assertGreater(self.mac.samples(), 0)
+        rec = pc.read_json(pc.away_path(self.home))
+        self.assertEqual((rec["on"], rec["by"]), (True, "voice"))
+        self.assertIn("away mode OFF", srv.set_away(False))
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_set_away_off_plays_the_welcome_back_on_the_mac(self):
+        """After a phone turn the route is the phone; ending Away moves it to the Mac at once,
+        so the line spoken right after set_away(False) plays on the Mac."""
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        self.phone.connected = True
+        pc.write_json(pc.away_path(self.home), pc.away_record(True, keep_mac_mic=True))
+        time.sleep(0.12)
+        self.assertTrue(ear.ROUTER.away_on())   # the ear's main loop has seen Away start
+        ear.emit({"type": "turn", "channel": pc.TURN_CHANNEL, "text": "I'm back",
+                  "wall_clock": time.time()})
+        self.assertEqual(pc.read_route(self.home), pc.ROUTE_PHONE)
+        self.assertIn("away mode OFF", srv.set_away(False))
+        self.assertEqual(pc.read_route(self.home), pc.ROUTE_MAC)
+        out = srv.speak("Welcome back.")
+        self.assertTrue(out.startswith("queued"), out)
+        self.assertNotIn("away", out)
+        self.wait_status(pc.ST_SPOKEN)
+        self.assertGreater(self.mac.samples(), 0)
+        self.assertEqual(self.phone.samples(), 0)
+
+    def test_set_away_says_when_the_phone_page_is_closed(self):
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        self.assertIn("isn't connected", srv.set_away(True))
+
+    # ---- notify.jsonl (stage C): the server only appends, the bridge decides ----
+    def notify_lines(self):
+        return pc.read_jsonl(pc.notify_log_path(self.home))
+
+    def test_notify_event_appends_a_contract_line(self):
+        srv._notify_event("waiting")
+        srv._notify_event("speak", msg_id="m1")
+        first, second = self.notify_lines()
+        self.assertEqual((first["kind"], first["session_id"], first["project"]), ("waiting", "s1", "ClariFi"))
+        self.assertNotIn("msg_id", first)
+        self.assertEqual((second["kind"], second["msg_id"]), ("speak", "m1"))
+        self.assertAlmostEqual(second["wall"], time.time(), delta=30)
+
+    def test_notify_event_never_raises(self):
+        (self.home / "notify.jsonl").mkdir()          # a directory where the file should be
+        srv._notify_event("waiting")
+
+    def test_speak_appends_a_speak_event_with_the_message_id(self):
+        srv.speak("Hello there.")
+        events = self.notify_lines()
+        _, recs = self.statuses()
+        self.assertEqual([e["kind"] for e in events], ["speak"])
+        self.assertEqual(events[0]["msg_id"], recs[0]["id"])
+
+    def test_not_spoken_away_lines_still_append_a_speak_event(self):
+        self.away()
+        srv.speak("Are you there?")
+        self.assertEqual(self.statuses()[0][-1][1], pc.ST_NOT_SPOKEN_AWAY)
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
+
+    def test_paused_and_loading_lines_append_a_speak_event(self):
+        pc.paused_path(self.home).touch()
+        srv.speak("Hi.")
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
+
+    def test_listen_appends_a_waiting_event(self):
+        with mock.patch.object(srv, "_listen", return_value="(silence)"):
+            srv.listen(timeout_s=0.1)
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["waiting"])
+
+
+if __name__ == "__main__":
+    unittest.main()

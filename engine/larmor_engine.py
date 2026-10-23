@@ -7,7 +7,11 @@ The menu-bar app starts, watches and restarts it; the ear (larmor_ear.py) calls 
     POST /speak           {"text"} (application/json) -> 24 kHz mono WAV bytes
     POST /speak_stream    {"text"} (application/json) -> chunked raw mono int16 PCM,
                           rate in X-Sample-Rate, sent as each piece renders
-    GET  /health          {"state": downloading|loading|ready|error, "progress", ...}
+    GET  /health          {"state": downloading|loading|ready|unloaded|error, "progress", ...}
+
+When the user has voice paused (~/.larmor/paused exists, set from the menu bar) for
+UNLOAD_AFTER_S, both models are dropped to free their memory (about 2 GB) and /health
+says "unloaded". When the pause ends they load again ("loading", a few seconds).
 
 Only local programs may call it. Anything a browser sends (an Origin or Sec-Fetch-Site
 header, or someone else's Host after DNS rebinding) is refused, so a web page can't use it.
@@ -49,6 +53,10 @@ XFADE_S = 0.03          # crossfade where the next render takes over
 # and a soft limiter above LIMIT_KNEE instead of a gain that changes between pieces.
 STREAM_GAIN = float(os.getenv("LARMOR_TTS_GAIN", "2.0"))
 LIMIT_KNEE = 0.8
+
+# Paused this long -> unload the models. LARMOR_UNLOAD_AFTER_S=0 never unloads.
+UNLOAD_AFTER_S = float(os.getenv("LARMOR_UNLOAD_AFTER_S", "600"))
+PAUSED = Path.home() / ".larmor" / "paused"
 
 STATE = {"state": "starting", "detail": "", "progress": 0.0,
          "downloaded_mb": 0, "total_mb": 0, "stt": False, "tts": False, "tts_sr": 24000}
@@ -120,6 +128,23 @@ def download_models() -> None:
 stt_jobs: queue.Queue = queue.Queue()
 tts_jobs: queue.Queue = queue.Queue()
 loaded = {"stt": threading.Event(), "tts": threading.Event()}
+unloaded = {"stt": threading.Event(), "tts": threading.Event()}
+reload = {"stt": threading.Event(), "tts": threading.Event()}
+UNLOAD = object()                     # queue sentinel: drop the model, wait for reload
+
+
+def _park(name: str) -> None:
+    """Called by a worker once it has dropped its model: free MLX's cached buffers,
+    then block until the pause ends."""
+    import gc
+    import mlx.core as mx
+    gc.collect()
+    mx.clear_cache()
+    STATE[name] = False
+    log(f"{name} unloaded")
+    unloaded[name].set()
+    reload[name].wait()
+    reload[name].clear()
 
 
 def stt_worker():
@@ -127,6 +152,12 @@ def stt_worker():
     from parakeet_mlx import from_pretrained
     from parakeet_mlx.audio import get_logmel
     mx.set_cache_limit(512 * 1024 ** 2)
+    while True:
+        _stt_serve(mx, from_pretrained, get_logmel)
+        _park("stt")
+
+
+def _stt_serve(mx, from_pretrained, get_logmel):
     t = time.time()
     m = from_pretrained(STT_MODEL)
     mx.eval(m.parameters())                      # weights load lazily; pay it now
@@ -135,7 +166,10 @@ def stt_worker():
     loaded["stt"].set()
     log(f"stt {STT_MODEL} ready in {time.time() - t:.1f}s")
     while True:
-        pcm, fut, loop = stt_jobs.get()
+        job = stt_jobs.get()
+        if job is UNLOAD:
+            return                               # m goes with this frame
+        pcm, fut, loop = job
         try:
             audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
             dur = len(audio) / SR
@@ -279,6 +313,12 @@ def _stream_one(model, sr: int, text: str, sink: dict, loop) -> float:
 
 
 def tts_worker():
+    while True:
+        _tts_serve()
+        _park("tts")
+
+
+def _tts_serve():
     from mlx_audio.tts.utils import load_model
     t = time.time()
     model = load_model(TTS_MODEL)
@@ -290,7 +330,10 @@ def tts_worker():
     loaded["tts"].set()
     log(f"tts {TTS_MODEL} ready in {time.time() - t:.1f}s, {sr} Hz")
     while True:
-        text, sink, fut, loop = tts_jobs.get()
+        job = tts_jobs.get()
+        if job is UNLOAD:
+            return                               # model goes with this frame
+        text, sink, fut, loop = job
         try:
             if sink is not None:
                 dur = _stream_one(model, sr, text, sink, loop)
@@ -332,6 +375,39 @@ def boot():
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         STATE.update(state="error", detail=f"{type(e).__name__}: {e}")
+
+
+def _paused_for() -> float:
+    try:
+        return time.time() - PAUSED.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def watch_pause():
+    """Unload both models once voice has been paused for UNLOAD_AFTER_S; load them
+    again as soon as the pause ends. Jobs sent while unloaded get a 503."""
+    while UNLOAD_AFTER_S > 0:
+        time.sleep(2)
+        if STATE["state"] == "ready" and _paused_for() > UNLOAD_AFTER_S:
+            log(f"voice paused {int(_paused_for() // 60)} min: unloading models")
+            for name, q in (("stt", stt_jobs), ("tts", tts_jobs)):
+                loaded[name].clear()
+                unloaded[name].clear()
+                q.put(UNLOAD)
+            for ev in unloaded.values():
+                ev.wait()
+            STATE.update(state="unloaded")
+        elif STATE["state"] == "unloaded" and not PAUSED.exists():
+            log("voice resumed: loading models")
+            STATE.update(state="loading")
+            for ev in reload.values():
+                ev.set()
+            for ev in loaded.values():
+                while not ev.wait(1):
+                    pass
+            STATE.update(state="ready")
+            log("ready")
 
 
 # ── http ──────────────────────────────────────────────────────────────────────
@@ -458,6 +534,7 @@ def watch_parent():
 def main():
     threading.Thread(target=boot, daemon=True, name="boot").start()
     threading.Thread(target=watch_parent, daemon=True, name="parent").start()
+    threading.Thread(target=watch_pause, daemon=True, name="pause").start()
     app = web.Application(client_max_size=64 * 1024 ** 2, middlewares=[local_only])
     app.router.add_post("/transcribe", transcribe)
     app.router.add_post("/warm", warm)

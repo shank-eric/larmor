@@ -1,0 +1,249 @@
+"""Smoke tests for larmor_ear.main().
+
+On 10/22 main() crashed at start because a local `pc` shadowed `import phone_contracts as pc`,
+and no unit test ran main(). MainRunTests runs the real main() against fakes: a mic that
+plays a short burst of "speech" and then ends, a VAD that scores loudness, a Smart Turn that
+always says done, and a canned transcript. No models load, no audio device opens, and every
+Larmor file lives in a temp dir. MainShadowingTests checks the symbol table as well.
+Larmor's Python 3.12.
+"""
+import ast
+import json
+import symtable
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+try:
+    import numpy as np
+    import larmor_ear as ear
+except Exception as exc:  # noqa: BLE001
+    ear = None
+    SKIP = "needs Larmor's Python 3.12: %s" % exc
+else:
+    SKIP = ""
+
+import phone_contracts as pc  # noqa: E402
+
+TRANSCRIPT = "hello from the smoke test"
+CHUNK_FRAMES = 4                        # mic chunks of 4 VAD frames (128 ms)
+
+
+def module_uses(node, alias):
+    """True when the function reads `alias.something`, which is how a module alias is used."""
+    for sub in ast.walk(node):
+        if (isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name)
+                and sub.value.id == alias):
+            return True
+    return False
+
+
+SOURCE = Path(__file__).resolve().parents[2] / "larmor_ear.py"
+
+
+def function_table(top, name):
+    for child in top.get_children():
+        if child.get_type() == "function" and child.get_name() == name:
+            return child
+    raise AssertionError("no function %s" % name)
+
+
+@unittest.skipIf(ear is None, SKIP)
+class MainShadowingTests(unittest.TestCase):
+    def test_main_exists(self):
+        self.assertTrue(callable(ear.main))
+
+    def test_main_has_no_local_that_shadows_a_module_alias_it_uses(self):
+        """A local that has the name of an imported module alias makes the name local for the
+        whole function, so `alias.attr` in main() raises UnboundLocalError at start. main() still
+        has a local `pc` (the Smart Turn probability), which is fine only while main() reads the
+        module through its full name, `phone_contracts`, as it does since 17e95d0."""
+        text = SOURCE.read_text()
+        top = symtable.symtable(text, str(SOURCE), "exec")
+        aliases = {s.get_name() for s in top.get_symbols() if s.is_imported()}
+        self.assertIn("pc", aliases)           # the alias that bit us
+        main_table = function_table(top, "main")
+        local_aliases = {s.get_name() for s in main_table.get_symbols()
+                         if s.get_name() in aliases and s.is_local()}
+        main_ast = next(n for n in ast.parse(text).body
+                        if isinstance(n, ast.FunctionDef) and n.name == "main")
+        broken = sorted(a for a in local_aliases if module_uses(main_ast, a))
+        self.assertEqual(broken, [], "main() uses a module alias that it also assigns: %s" % broken)
+
+
+class FakeMicAudio:
+    """Audio's surface for main(): one second of quiet, one of loud "speech", three of quiet,
+    then the helper "exits" (frames() ends), which makes main() return."""
+
+    def __init__(self):
+        self.state = "starting"
+        self.mic_rate = ear.SR
+        self.ref_rate = 48000
+        self.starts = 0
+        self.closed = False
+
+    @property
+    def up(self):
+        return self.state == "up"
+
+    def start(self):
+        self.starts += 1
+        self.state = "up"
+
+    def stop(self, state="paused"):
+        self.state = state
+
+    def close(self):
+        self.closed = True
+        self.stop("stopped")
+
+    def play(self, pcm):
+        pass
+
+    def flush(self):
+        pass
+
+    def frames(self):
+        chunk = ear.FRAME * CHUNK_FRAMES
+        seconds_per_chunk = chunk / ear.SR
+        quiet = np.zeros(chunk, dtype=np.float32)
+        loud = (0.3 * np.sin(np.arange(chunk) * 2 * np.pi * 220 / ear.SR)).astype(np.float32)
+        for seconds, samples in ((1.0, quiet), (1.0, loud), (3.0, quiet)):
+            for _ in range(int(seconds / seconds_per_chunk)):
+                time.sleep(0.002)               # leave the transcript thread room to finish
+                yield samples
+
+
+class LoudnessVad:
+    def __init__(self, path=None):
+        pass
+
+    def reset(self):
+        pass
+
+    def __call__(self, frame):
+        return 0.9 if float(np.abs(frame).mean()) > 0.01 else 0.0
+
+
+class AlwaysDoneTurn:
+    def __init__(self, *args):
+        self.calls = 0
+
+    def p_complete(self, audio):
+        self.calls += 1
+        return 0.99
+
+
+class FakePhoneSink:
+    def __init__(self, url, on_activity=None, retry_s=2.0):
+        self.url = url
+        self.on_activity = on_activity
+        self.connected = False
+        self.ref_rate = pc.TTS_RATE
+
+    def play(self, pcm):
+        pass
+
+    def flush(self):
+        pass
+
+
+@unittest.skipIf(ear is None, SKIP)
+class MainRunTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        names = ("Audio", "Vad", "SmartTurn", "PhoneSink", "transcribe", "ThreadingHTTPServer",
+                 "ENGINE", "OUT", "INFO", "PAUSED", "BASE", "ROUTER")
+        saved = {name: getattr(ear, name) for name in names}
+        saved_control = (ear.Control.mouth, ear.Control.audio)
+        self.addCleanup(self._restore, saved, saved_control)
+        self.audio = FakeMicAudio()
+        self.servers = []
+        real_server = ear.ThreadingHTTPServer
+
+        def tracked_server(*args, **kwargs):
+            server = real_server(*args, **kwargs)
+            self.servers.append(server)
+            return server
+
+        ear.Audio = lambda: self.audio
+        ear.Vad = LoudnessVad
+        ear.SmartTurn = AlwaysDoneTurn
+        ear.PhoneSink = FakePhoneSink
+        ear.transcribe = lambda audio: TRANSCRIPT
+        ear.ThreadingHTTPServer = tracked_server
+        ear.ENGINE = "http://127.0.0.1:9"       # /warm fails quietly, as with no engine
+        ear.OUT = self.base / "turns.jsonl"
+        ear.INFO = self.base / "ear.json"
+        ear.PAUSED = self.base / "paused"
+        ear.BASE = self.base
+
+    @staticmethod
+    def _restore(saved, saved_control):
+        for name, value in saved.items():
+            setattr(ear, name, value)
+        ear.Control.mouth, ear.Control.audio = saved_control
+
+    def tearDown(self):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+
+    def start_main(self):
+        errors = []
+
+        def run():
+            try:
+                ear.main()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, errors
+
+    def finish(self, thread, errors, timeout=20.0):
+        thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "main() didn't return after the mic ended")
+        self.assertEqual(errors, [])
+
+    def turns(self):
+        return pc.read_jsonl(ear.OUT)
+
+    def test_main_hears_a_turn_and_exits_when_the_mic_ends(self):
+        thread, errors = self.start_main()
+        self.finish(thread, errors)
+        turns = self.turns()
+        self.assertEqual([(t["channel"], t["text"]) for t in turns], [("mic", TRANSCRIPT)])
+        self.assertEqual(self.audio.starts, 1)
+        self.assertTrue(self.audio.closed)
+        self.assertFalse(ear.INFO.exists(), "main() removes ear.json on the way out")
+        self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
+
+    def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
+        pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))
+        thread, errors = self.start_main()
+        deadline = time.time() + 5
+        while not ear.INFO.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        info = json.loads(ear.INFO.read_text())
+        self.assertGreater(info["port"], 0)
+        time.sleep(0.2)
+        self.assertEqual(self.audio.starts, 0, "Away mode keeps the Mac mic closed")
+        self.assertEqual(pc.read_route(self.base), pc.ROUTE_PHONE)
+        pc.away_path(self.base).unlink()        # "I'm back"
+        self.finish(thread, errors)
+        self.assertEqual(self.audio.starts, 1)
+        self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
+        self.assertEqual([t["text"] for t in self.turns()], [TRANSCRIPT])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -408,10 +408,16 @@ def _record_spoken(text: str, status: str, msg_id: str | None = None) -> str | N
 
 
 def _notify_event(kind: str, msg_id: str | None = None) -> None:
-    """Agent C fills this in. Append {kind, session_id, project, wall, msg_id?} to
-    ~/.larmor/notify.jsonl (kinds in phone_contracts.py). Append only: the bridge decides
-    whether to send. Must never raise into speak() or listen(). Does nothing until then."""
-    return None
+    """Append {kind, session_id, project, wall, msg_id?} to ~/.larmor/notify.jsonl (kinds in
+    phone_contracts.py). Append only: the phone bridge decides whether to send anything.
+    Never raises into speak() or listen()."""
+    try:
+        s = _read_session()
+        pc.append_jsonl(pc.notify_log_path(HOME), pc.notify_event(
+            kind, session_id=s.get("session_id"),
+            project=s.get("project") or Path.cwd().name, msg_id=msg_id))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _speak(text: str, msg_id: str | None = None) -> str:

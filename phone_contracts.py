@@ -46,8 +46,9 @@ C_STOP = "stop"                  # {}
 C_PAUSE = "pause"                # {on}
 C_AWAY = "away"                  # {on}
 C_PUSH_SUB = "push_sub"          # {subscription}
+C_VISIBLE = "visible"            # {on}  the page is visible (true) or hidden (false)
 CLIENT_TYPES = (C_HELLO, C_PTT_START, C_PTT_END, C_PTT_CANCEL, C_PLAY,
-                C_STOP, C_PAUSE, C_AWAY, C_PUSH_SUB)
+                C_STOP, C_PAUSE, C_AWAY, C_PUSH_SUB, C_VISIBLE)
 
 # server to client
 S_SNAPSHOT = "snapshot"          # {last, state}
@@ -65,7 +66,7 @@ SERVER_TYPES = (S_SNAPSHOT, S_STATE, S_MESSAGE, S_HEARD, S_AUDIO_START,
 CLIENT_FIELDS: Dict[str, tuple] = {
     C_HELLO: ("token",), C_PTT_START: ("id",), C_PTT_END: ("id",),
     C_PTT_CANCEL: (), C_PLAY: ("msg_id",), C_STOP: (), C_PAUSE: ("on",),
-    C_AWAY: ("on",), C_PUSH_SUB: ("subscription",),
+    C_AWAY: ("on",), C_PUSH_SUB: ("subscription",), C_VISIBLE: ("on",),
 }
 SERVER_FIELDS: Dict[str, tuple] = {
     S_SNAPSHOT: ("last", "state"),
@@ -311,14 +312,20 @@ NOTIFY_KINDS = (N_WAITING, N_SPEAK, N_PERMISSION, N_IDLE_INPUT, N_FINISHED)
 
 
 def notify_event(kind: str, session_id: Optional[str] = None, project: Optional[str] = None,
-                 wall: Optional[float] = None, msg_id: Optional[str] = None) -> Dict[str, Any]:
-    """One notify.jsonl line. Hooks and the server only append; the bridge decides."""
+                 wall: Optional[float] = None, msg_id: Optional[str] = None,
+                 text: Optional[str] = None) -> Dict[str, Any]:
+    """One notify.jsonl line. Hooks and the server only append; the bridge decides.
+
+    text is optional: the Notification hook's own message. It stays on the Mac and
+    only reaches the phone, encrypted, when notify.include_text is on."""
     if kind not in NOTIFY_KINDS:
         raise ContractError("bad kind: %r" % (kind,))
     ev = {"kind": kind, "session_id": session_id, "project": project,
           "wall": time.time() if wall is None else wall}
     if msg_id is not None:
         ev["msg_id"] = msg_id
+    if text:
+        ev["text"] = text
     return ev
 
 

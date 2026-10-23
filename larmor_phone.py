@@ -83,6 +83,7 @@ DISPATCH: Dict[str, Handler] = {
     pc.C_PAUSE: phone_replies.handle_pause,          # B
     pc.C_AWAY: phone_replies.handle_away,            # B
     pc.C_PUSH_SUB: phone_notify.handle_push_sub,     # C
+    pc.C_VISIBLE: phone_notify.handle_visible,       # C
 }
 # Binary frames (PTT audio) go to phone_input.on_audio_frame.
 # On disconnect, phone_input.on_disconnect and phone_replies.on_disconnect run.
@@ -156,6 +157,7 @@ def make_app(base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
     app["press_tasks"] = set()    # Agent A: finishing presses (transcripts in flight)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/vapid", phone_notify.vapid_handler)    # C: the page's push key
     app.router.add_static("/", str(PHONE_DIR), show_index=False)
     app.on_startup.append(phone_replies.start)
     app.on_startup.append(phone_notify.start)

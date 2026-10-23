@@ -20,6 +20,7 @@
     C_PAUSE: "pause",
     C_AWAY: "away",
     C_PUSH_SUB: "push_sub",
+    C_VISIBLE: "visible",
 
     // server to client
     S_SNAPSHOT: "snapshot",

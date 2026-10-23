@@ -14,6 +14,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -190,6 +191,46 @@ class SpeakTests(unittest.TestCase):
     def test_set_away_says_when_the_phone_page_is_closed(self):
         pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
         self.assertIn("isn't connected", srv.set_away(True))
+
+    # ---- notify.jsonl (stage C): the server only appends, the bridge decides ----
+    def notify_lines(self):
+        return pc.read_jsonl(pc.notify_log_path(self.home))
+
+    def test_notify_event_appends_a_contract_line(self):
+        srv._notify_event("waiting")
+        srv._notify_event("speak", msg_id="m1")
+        first, second = self.notify_lines()
+        self.assertEqual((first["kind"], first["session_id"], first["project"]), ("waiting", "s1", "ClariFi"))
+        self.assertNotIn("msg_id", first)
+        self.assertEqual((second["kind"], second["msg_id"]), ("speak", "m1"))
+        self.assertAlmostEqual(second["wall"], time.time(), delta=30)
+
+    def test_notify_event_never_raises(self):
+        (self.home / "notify.jsonl").mkdir()          # a directory where the file should be
+        srv._notify_event("waiting")
+
+    def test_speak_appends_a_speak_event_with_the_message_id(self):
+        srv.speak("Hello there.")
+        events = self.notify_lines()
+        _, recs = self.statuses()
+        self.assertEqual([e["kind"] for e in events], ["speak"])
+        self.assertEqual(events[0]["msg_id"], recs[0]["id"])
+
+    def test_not_spoken_away_lines_still_append_a_speak_event(self):
+        self.away()
+        srv.speak("Are you there?")
+        self.assertEqual(self.statuses()[0][-1][1], pc.ST_NOT_SPOKEN_AWAY)
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
+
+    def test_paused_and_loading_lines_append_a_speak_event(self):
+        pc.paused_path(self.home).touch()
+        srv.speak("Hi.")
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
+
+    def test_listen_appends_a_waiting_event(self):
+        with mock.patch.object(srv, "_listen", return_value="(silence)"):
+            srv.listen(timeout_s=0.1)
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["waiting"])
 
 
 if __name__ == "__main__":

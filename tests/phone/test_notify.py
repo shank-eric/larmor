@@ -235,29 +235,29 @@ class GateTests(TempBase):
     def test_mac_active_blocks(self):
         app = make_app(self.base)
         with self.idle(5.0):
-            self.assertFalse(pn.should_notify(ev(), app, time.time()))
+            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
 
     def test_mac_idle_allows(self):
         app = make_app(self.base)
         with self.idle(500.0):
-            self.assertTrue(pn.should_notify(ev(), app, time.time()))
+            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
 
     def test_idle_threshold_comes_from_config(self):
         app = make_app(self.base, notify={"mac_idle_s": 10})
         with self.idle(11.0):
-            self.assertTrue(pn.should_notify(ev(), app, time.time()))
+            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
         with self.idle(9.0):
-            self.assertFalse(pn.should_notify(ev(), app, time.time()))
+            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
 
     def test_unknown_idle_time_still_notifies(self):
         app = make_app(self.base)
         with self.idle(None):
-            self.assertTrue(pn.should_notify(ev(), app, time.time()))
+            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
 
     def test_page_visible_blocks_even_when_mac_is_idle(self):
         app = make_app(self.base, visible=True)
         with self.idle(500.0):
-            self.assertFalse(pn.should_notify(ev(), app, time.time()))
+            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
 
     def test_visible_only_counts_authed_connections(self):
         app = make_app(self.base, conns=False)
@@ -265,6 +265,18 @@ class GateTests(TempBase):
         self.assertFalse(pn.page_visible(app))
         app["conns"].add(FakeConn(authed=True, visible=True))
         self.assertTrue(pn.page_visible(app))
+
+    def test_voice_lines_and_waits_notify_only_in_away_mode(self):
+        # Talking by voice leaves the keyboard and mouse alone, so the Mac looks idle.
+        app = make_app(self.base)
+        with self.idle(500.0):
+            for kind in ("speak", "waiting"):
+                self.assertFalse(pn.should_notify(ev(kind), app, time.time()), kind)
+            for kind in ("permission", "idle_input", "finished"):
+                self.assertTrue(pn.should_notify(ev(kind), app, time.time()), kind)
+        pc.write_json(pc.away_path(self.base), pc.away_record(True))
+        for kind in ("speak", "waiting"):
+            self.assertTrue(pn.should_notify(ev(kind), app, time.time()), kind)
 
     def test_away_skips_the_idle_gate(self):
         app = make_app(self.base, away=True)
@@ -289,7 +301,9 @@ class GateTests(TempBase):
         self.assertEqual(pn.block_reason(bad, app, time.time()), "kind")
         self.assertEqual(pn.block_reason(ev(wall=time.time() - 3600), app, time.time()), "stale")
         with self.idle(5.0):
-            self.assertEqual(pn.block_reason(ev(), app, time.time()), "mac active")
+            self.assertEqual(pn.block_reason(ev("permission"), app, time.time()), "mac active")
+        with self.idle(500.0):
+            self.assertEqual(pn.block_reason(ev(), app, time.time()), "not away")
         pn._st(app).last_sent["s1"] = time.time()
         self.assertEqual(pn.block_reason(ev(), app, time.time()), "throttled")
         app = make_app(self.base, away=True, visible=True)

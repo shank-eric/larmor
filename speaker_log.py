@@ -7,6 +7,11 @@ weights) in a background thread, and one line goes to ~/.larmor/speaker.jsonl:
     {"wall_clock": <same as the turn in turns.jsonl>, "speech_s": 2.4, "dur_s": 3.1,
      "model": "wespeaker_en_voxceleb_resnet34", "embed_ms": 140.2, "emb": [256 floats]}
 
+Shadow mode: when ~/.larmor/voiceprint-trial.json exists (made by speaker_report.py), each line
+also gets its cosine `score` against it, the voiceprint's `threshold` and `would_pass` (turns
+under SHADOW_MIN_SPEECH_S always pass). It's only logged. Once a day, on the first logged turn
+of the day, speaker_report.write_readiness rewrites ~/.larmor/speaker-readiness.md.
+
 Nothing is dropped or changed: turns reach the agent exactly as before. No audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -35,6 +40,9 @@ SAMPLE_RATE = 16000
 MAX_SECONDS = 6.0                 # longer turns: embed their last 6 s of speech
 MIN_SECONDS = 0.5                 # shorter than this after trimming: not worth a line
 QUEUE_SIZE = 8                    # turns waiting to be embedded; more than that are skipped
+VOICEPRINT_NAME = "voiceprint-trial.json"
+READINESS_NAME = "speaker-readiness.md"
+SHADOW_MIN_SPEECH_S = 1.5         # shorter turns would always pass (the plan never drops them)
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
 FRAME_SHIFT = 160                 # 10 ms
@@ -112,9 +120,13 @@ class SpeakerLog:
     """Embeds turns on one background thread and appends their lines to speaker.jsonl."""
 
     def __init__(self, base=None, embedder=None, log=print):
-        self.path = phone_contracts.home(base) / LOG_NAME
+        self.home = phone_contracts.home(base)
+        self.path = self.home / LOG_NAME
         self.embedder = embedder if embedder is not None else Embedder()
         self.log = log
+        self.voiceprint = None      # (vector, threshold) from voiceprint-trial.json, or None
+        self.voiceprint_mtime = None
+        self.readiness_tried = None   # the day the summary was last attempted
         self.turns = queue.Queue(maxsize=QUEUE_SIZE)
         threading.Thread(target=self._work, daemon=True).start()
 
@@ -131,6 +143,7 @@ class SpeakerLog:
                 line = self.line(audio, wall_clock)
                 if line is not None:
                     self._append(line)
+                    self._daily_readiness()
             except Exception as e:  # noqa: BLE001  (never take the ear down)
                 self.log("speaker log failed:", e)
             finally:
@@ -144,10 +157,60 @@ class SpeakerLog:
         speech = speech[-int(MAX_SECONDS * SAMPLE_RATE):]
         started = time.perf_counter()
         vector = self.embedder(speech)
-        return {"wall_clock": wall_clock, "speech_s": round(speech_s, 2),
+        line = {"wall_clock": wall_clock, "speech_s": round(speech_s, 2),
                 "dur_s": round(len(audio) / SAMPLE_RATE, 2), "model": MODEL_NAME,
                 "embed_ms": round((time.perf_counter() - started) * 1000, 1),
                 "emb": [round(float(value), 5) for value in vector]}
+        line.update(self.shadow(vector, speech_s))
+        return line
+
+    def _load_voiceprint(self):
+        """The trial voiceprint as (vector, threshold), reread when the file changes."""
+        path = self.home / VOICEPRINT_NAME
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            self.voiceprint = self.voiceprint_mtime = None
+            return None
+        if mtime != self.voiceprint_mtime:
+            self.voiceprint_mtime = mtime
+            self.voiceprint = None
+            try:
+                body = json.loads(path.read_text())
+                vector = np.asarray(body["vector"], dtype=np.float64)
+                if body.get("model") == MODEL_NAME and vector.shape == (256,) and "threshold" in body:
+                    self.voiceprint = (vector / np.linalg.norm(vector), float(body["threshold"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return self.voiceprint
+
+    def shadow(self, vector: np.ndarray, speech_s: float) -> dict:
+        """{score, threshold, would_pass} against the trial voiceprint, or {} without one."""
+        voiceprint = self._load_voiceprint()
+        if voiceprint is None:
+            return {}
+        centroid, threshold = voiceprint
+        score = float(np.dot(vector, centroid))
+        return {"score": round(score, 4), "threshold": threshold,
+                "would_pass": bool(speech_s < SHADOW_MIN_SPEECH_S or score >= threshold)}
+
+    def _daily_readiness(self) -> None:
+        """Rewrite speaker-readiness.md on the first logged turn of a new day."""
+        path = self.home / READINESS_NAME
+        today = time.strftime("%Y-%m-%d")
+        if self.readiness_tried == today:
+            return                  # once a day, even when it failed
+        self.readiness_tried = today
+        try:
+            if time.strftime("%Y-%m-%d", time.localtime(path.stat().st_mtime)) == today:
+                return
+        except OSError:
+            pass
+        import speaker_report       # here, not at the top: it imports this module
+        try:
+            self.log("speaker readiness:", speaker_report.write_readiness(self.home, self.embedder))
+        except ValueError:
+            pass                    # too few turns yet
 
     def _append(self, line: dict) -> None:
         self.path.parent.mkdir(exist_ok=True)

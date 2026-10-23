@@ -143,5 +143,107 @@ class SpeakerLogTests(unittest.TestCase):
                 os.environ["LARMOR_SPEAKER_LOG"] = saved_env
 
 
+
+@unittest.skipIf(speaker_log is None, SKIP)
+class ShadowTests(unittest.TestCase):
+    """Shadow mode: score and log, never drop."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.embedder = speaker_log.Embedder()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.speaker = speaker_log.SpeakerLog(self.base, embedder=self.embedder, log=lambda *parts: None)
+        self.speaker._daily_readiness = lambda: None
+
+    def write_voiceprint(self, audio, threshold, model=None):
+        body = {"trial": True, "model": model or speaker_log.MODEL_NAME, "count": 1,
+                "threshold": threshold, "vector": [float(v) for v in self.embedder(audio)]}
+        path = self.base / speaker_log.VOICEPRINT_NAME
+        path.write_text(json.dumps(body))
+        os.utime(path, (time.time() + 5, time.time() + 5))        # a new mtime even within a second
+
+    def test_no_voiceprint_means_no_shadow_fields(self):
+        line = self.speaker.line(voice_like(2.0), 1.0)
+        self.assertNotIn("score", line)
+        self.assertNotIn("would_pass", line)
+
+    def test_a_turn_gets_its_score_threshold_and_would_pass(self):
+        self.write_voiceprint(voice_like(3.0), 0.5)
+        line = self.speaker.line(voice_like(3.0), 1.0)
+        self.assertGreater(line["score"], 0.99)
+        self.assertEqual(line["threshold"], 0.5)
+        self.assertTrue(line["would_pass"])
+
+    def test_below_the_threshold_would_fail_but_short_turns_always_pass(self):
+        self.write_voiceprint(voice_like(3.0), 1.5)               # nothing can reach it
+        self.assertFalse(self.speaker.line(voice_like(2.0), 1.0)["would_pass"])
+        self.assertTrue(self.speaker.line(voice_like(1.0), 1.0)["would_pass"])
+
+    def test_the_voiceprint_is_reread_when_it_changes_and_a_wrong_model_is_ignored(self):
+        self.write_voiceprint(voice_like(3.0), 0.5)
+        self.assertEqual(self.speaker.line(voice_like(2.0), 1.0)["threshold"], 0.5)
+        self.write_voiceprint(voice_like(3.0), 0.4)
+        self.assertEqual(self.speaker.line(voice_like(2.0), 1.0)["threshold"], 0.4)
+        self.write_voiceprint(voice_like(3.0), 0.4, model="another_model")
+        self.assertNotIn("score", self.speaker.line(voice_like(2.0), 1.0))
+
+    def test_the_readiness_summary_is_attempted_once_a_day(self):
+        speaker = speaker_log.SpeakerLog(self.base, embedder=self.embedder, log=lambda *parts: None)
+        calls = []
+        import speaker_report
+        saved = speaker_report.write_readiness
+        speaker_report.write_readiness = lambda home, embedder=None: calls.append(home) or "Not yet."
+        try:
+            speaker._daily_readiness()
+            speaker._daily_readiness()
+        finally:
+            speaker_report.write_readiness = saved
+        self.assertEqual(len(calls), 1)
+
+
+@unittest.skipIf(speaker_log is None, SKIP)
+class ReadinessTests(unittest.TestCase):
+    """speaker_report.readiness against its up-front criteria, on made-up scores."""
+
+    def turns_and_scores(self, days, per_day, low=0.6):
+        import datetime
+        turns, scores = [], []
+        for day in range(days):
+            noon = datetime.datetime(2026, 10, 23 + day, 12).timestamp()
+            for index in range(per_day):
+                turns.append({"wall_clock": noon + 60 * index, "speech_s": 3.0, "text": "hello"})
+                scores.append(low + 0.3 * index / per_day)
+        return turns, np.array(scores)
+
+    def test_ready_when_every_criterion_holds(self):
+        import speaker_report
+        turns, scores = self.turns_and_scores(days=5, per_day=70)
+        ready, verdict, text = speaker_report.readiness(turns, scores, 0.55, {1.5: [0.2], 3.0: [0.3]})
+        self.assertTrue(ready, verdict)
+        self.assertEqual(verdict, "Ready to enforce at 0.55, Away mode first.")
+        self.assertIn("| Days with 20+ turns of 1.5 s or more | 5 | 5 | yes |", text)
+
+    def test_not_yet_names_each_failed_criterion(self):
+        import speaker_report
+        turns, scores = self.turns_and_scores(days=2, per_day=30, low=0.3)
+        ready, verdict, text = speaker_report.readiness(turns, scores, 0.5, {1.5: [0.45]})
+        self.assertFalse(ready)
+        for reason in ("2 of 5 days", "60 of 300 such turns", "margin over the TTS voice 0.05",
+                       "fall below 0.50"):
+            self.assertIn(reason, verdict)
+        self.assertIn("## Turns of 1.5 s or more below the threshold", text)
+
+    def test_no_tts_clips_is_not_ready(self):
+        import speaker_report
+        turns, scores = self.turns_and_scores(days=5, per_day=70)
+        ready, verdict, _ = speaker_report.readiness(turns, scores, 0.55, None)
+        self.assertFalse(ready)
+        self.assertIn("no TTS clips", verdict)
+
+
 if __name__ == "__main__":
     unittest.main()

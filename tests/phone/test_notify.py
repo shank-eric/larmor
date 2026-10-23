@@ -489,6 +489,67 @@ class SenderTests(AioHTTPTestCase):
         self.assertTrue(detail.startswith("ClientConnectorError"), detail)
 
 
+class WaitingOnceTests(AioHTTPTestCase):
+    """One "Claude is waiting" alert per wait: listen() timing out and starting again with
+    nothing new in between must not alert again."""
+
+    async def get_application(self):
+        return web.Application()
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.push = MockPush()
+        await self.push.start()
+        pn.add_subscription(Receiver().subscription(self.push.url()), self.base)
+        self.bridge = make_app(self.base, notify={"throttle_s": 0}, away=True, conns=False)
+
+    async def asyncTearDown(self):
+        await self.push.close()
+        await super().asyncTearDown()
+
+    async def send(self, kind, **kw):
+        return await pn.handle_event(ev(kind, **kw), self.bridge)
+
+    async def test_repeated_waits_alert_once(self):
+        self.assertTrue(await self.send("waiting"))
+        self.assertFalse(await self.send("waiting"))
+        self.assertFalse(await self.send("waiting"))
+        self.assertEqual(len(self.push.requests), 1)
+        self.assertEqual(pn.block_reason(ev("waiting"), self.bridge, time.time()), "already alerted")
+
+    async def test_a_new_line_lets_the_next_wait_alert(self):
+        await self.send("waiting")
+        self.assertTrue(await self.send("speak", msg_id="m2"))
+        self.assertTrue(await self.send("waiting"))
+        self.assertEqual(len(self.push.requests), 3)
+
+    async def test_a_user_turn_lets_the_next_wait_alert(self):
+        await self.send("waiting")
+        pc.append_jsonl(pc.turns_log_path(self.base), {"type": "turn", "channel": "phone", "text": "hi",
+                                                       "is_turn_end": True, "wall_clock": time.time() + 1})
+        self.assertTrue(await self.send("waiting"))
+        self.assertEqual(len(self.push.requests), 2)
+
+    async def test_waits_are_per_session(self):
+        await self.send("waiting", session="s1")
+        self.assertTrue(await self.send("waiting", session="s2"))
+
+    async def test_a_wait_that_was_not_sent_does_not_count(self):
+        self.push.status = 500
+        self.assertFalse(await self.send("waiting"))
+        self.push.status = 201
+        self.assertTrue(await self.send("waiting"))
+
+    async def test_repeat_waits_stay_out_of_the_log(self):
+        await self.send("waiting")
+        del LOG[:]
+        await self.send("waiting")
+        self.assertEqual(LOG, [])
+
+
 class PushTlsTests(unittest.TestCase):
     def test_push_tls_verifies_against_a_loaded_ca_bundle(self):
         # python.org's Python has no CA bundle of its own, so the default context

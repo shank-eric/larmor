@@ -266,6 +266,7 @@ class _Notify:
         self.task = None
         self.last_sent = {}         # session key -> time of the last push
         self.pending = {}           # rid -> {what, sent, warned}: pushes not yet shown
+        self.waiting_alerted = {}   # session key -> time its "waiting" alert went out
 
 
 _STATES = weakref.WeakKeyDictionary()
@@ -292,10 +293,12 @@ VOICE_KINDS = (pc.N_SPEAK, pc.N_WAITING)
 
 
 def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Optional[str]:
-    """Why this event gets no notification ("kind", "stale", "throttled", "page visible",
-    "not away", "mac active"), or None to send it.
+    """Why this event gets no notification ("kind", "stale", "already alerted", "throttled",
+    "page visible", "not away", "mac active"), or None to send it.
 
-    At most one notification per session per throttle window, and none while the page is
+    One "waiting" alert per wait: a session that goes back into listen() with nothing new
+    gets no second one until it speaks again or the user takes a turn. At most one
+    notification per session per throttle window, and none while the page is
     visible. Voice lines and waits (speak, waiting) notify only in Away mode: a voice
     conversation leaves the keyboard and mouse untouched, so the Mac looks idle while the
     user is right there talking. Hook events (permission, idle_input, finished) notify in
@@ -308,6 +311,8 @@ def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Opt
     wall = event.get("wall")
     if isinstance(wall, (int, float)) and now - wall > STALE_EVENT_S:
         return "stale"
+    if event.get("kind") == pc.N_WAITING and _waiting_already_alerted(event, app):
+        return "already alerted"
     last = _st(app).last_sent.get(session_key(event))
     if last is not None and now - last < float(notify.get("throttle_s", 60)):
         return "throttled"
@@ -319,6 +324,20 @@ def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Opt
         return "not away"
     idle = mac_idle_seconds()
     return None if idle is None or idle > float(notify.get("mac_idle_s", 120)) else "mac active"
+
+
+def _waiting_already_alerted(event: Dict[str, Any], app: web.Application) -> bool:
+    """True when this session's "waiting" alert went out and the user hasn't taken a turn
+    since. (A new speak line clears it in handle_event.)"""
+    waiting = _st(app).waiting_alerted
+    alerted_at = waiting.get(session_key(event))
+    if alerted_at is None:
+        return False
+    last_turn = pc.last_turn_wall(app["base"])
+    if last_turn is not None and last_turn > alerted_at:
+        del waiting[session_key(event)]
+        return False
+    return True
 
 
 def should_notify(event: Dict[str, Any], app: web.Application, now: float) -> bool:
@@ -471,8 +490,8 @@ async def receipt_handler(request: web.Request) -> web.StreamResponse:
 
 def _log_skip(event: Dict[str, Any], reason: str, app: web.Application) -> None:
     """Log a skipped event while Away is on, where a silent skip looks like a lost push.
-    Unknown kinds and throttled waits (one every few seconds) are left out."""
-    if reason == "kind" or (reason == "throttled" and event.get("kind") == pc.N_WAITING):
+    Unknown kinds, throttled waits (one every few seconds) and repeat waits are left out."""
+    if reason in ("kind", "already alerted") or (reason == "throttled" and event.get("kind") == pc.N_WAITING):
         return
     if pc.read_away(app["base"]).get("on"):
         log("skip", describe(event), reason)
@@ -483,6 +502,8 @@ async def handle_event(event: Dict[str, Any], app: web.Application) -> bool:
     each push's outcome. Each push gets its own rid in the payload, for the receipt.
     Returns True when at least one push was accepted, and starts the throttle window."""
     now = time.time()
+    if event.get("kind") != pc.N_WAITING:
+        _st(app).waiting_alerted.pop(session_key(event), None)     # something new: next wait alerts
     reason = block_reason(event, app, now)
     if reason is not None:
         _log_skip(event, reason, app)
@@ -505,6 +526,8 @@ async def handle_event(event: Dict[str, Any], app: web.Application) -> bool:
             _expect_receipt(app, rid, what, now)
     if sent:
         _st(app).last_sent[session_key(event)] = now
+        if event.get("kind") == pc.N_WAITING:
+            _st(app).waiting_alerted[session_key(event)] = now
     return sent
 
 

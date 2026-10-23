@@ -19,7 +19,7 @@
       var button = document.createElement("button");
       button.type = "button";
       button.textContent = "Turn on alerts";
-      button.style.cssText = "font: inherit; padding: 10px 16px; border-radius: 8px; border: 0; background: #2b6; color: #111;";
+      button.className = "alerts-button";
       el.textContent = "";
       el.appendChild(status);
       el.appendChild(button);

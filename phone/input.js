@@ -15,14 +15,12 @@
       var button = document.createElement("button");
       var status = document.createElement("p");
       button.type = "button";
+      button.className = "ptt";
       button.textContent = "Hold to talk";
-      button.setAttribute("style",
-        "width:100%;height:9rem;font:inherit;font-size:1.4rem;border:0;border-radius:16px;" +
-        "background:#2a5;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none;");
-      status.setAttribute("style", "margin:8px 0 0;min-height:1.4em;color:#9cf;");
+      status.className = "ptt-status";
       status.setAttribute("aria-live", "polite");
+      el.appendChild(status);         // the status sits above the button (styles in index.html)
       el.appendChild(button);
-      el.appendChild(status);
 
       var audioContext = null;
       var worklet = null;
@@ -39,10 +37,10 @@
       function render() {
         var online = ctx.isConnected();
         button.disabled = paused || !online;
-        button.style.opacity = button.disabled ? "0.45" : "1";
-        button.style.background = held ? "#c33" : "#2a5";
+        button.classList.toggle("down", held);
         if (paused) { say("Voice is paused"); }
         else if (!online) { say("Connecting…"); }
+        else if (status.textContent === "Connecting…" || status.textContent === "Voice is paused") { say(""); }
       }
 
       function newTurnId() {

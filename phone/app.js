@@ -71,9 +71,18 @@
     try { return localStorage.getItem("larmor_token") || ""; } catch (e) { return ""; }
   }
 
+  // The status line's connection dot.
+  function showConnection(on) {
+    var el = document.getElementById("conn");
+    if (!el) { return; }
+    el.textContent = on ? "connected" : "connecting…";
+    el.classList.toggle("on", on);
+  }
+
   function setConnected(on) {
     if (connected === on) { return; }
     connected = on;
+    showConnection(on);
     connectionHandlers.forEach(function (fn) { fn(on); });
   }
 

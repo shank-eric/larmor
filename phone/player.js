@@ -20,28 +20,35 @@
 
   LarmorApp.register("player", {
     init: function (ctx) {
+      // The message, Play and Stop go in the middle region; the Away line and its button
+      // go at the top (index.html has the styles).
       var el = ctx.region("player");
+      var awayRow = ctx.region("away");
       el.innerHTML = "";
-      function make(tag, style, text) {
+      awayRow.innerHTML = "";
+      function make(tag, className, text) {
         var node = document.createElement(tag);
-        if (style) { node.setAttribute("style", style); }
+        if (className) { node.className = className; }
         if (text) { node.textContent = text; }
         return node;
       }
-      var awayBanner = make("p", "margin:0 0 10px;padding:8px 10px;border-radius:8px;" +
-        "background:#1d3b5a;color:#cfe6ff;display:none;", "Away: Claude's replies come to this phone.");
-      var meta = make("p", "margin:0 0 6px;color:#999;font-size:0.85rem;min-height:1.2em;");
-      var text = make("p", "margin:0 0 12px;font-size:1.15rem;line-height:1.4;white-space:pre-wrap;",
-        "No message yet.");
-      var row = make("div", "display:flex;gap:8px;flex-wrap:wrap;");
-      var buttonStyle = "flex:1;min-width:6rem;min-height:3rem;font:inherit;border:0;" +
-        "border-radius:10px;color:#fff;";
-      var play = make("button", buttonStyle + "background:#2a6fdb;", "Play");
-      var stop = make("button", buttonStyle + "background:#555;", "Stop");
-      var away = make("button", buttonStyle + "background:#6b4fa0;", "I'm away");
-      var note = make("p", "margin:8px 0 0;color:#9cf;min-height:1.2em;");
-      [play, stop, away].forEach(function (b) { b.type = "button"; row.appendChild(b); });
-      [awayBanner, meta, text, row, note].forEach(function (n) { el.appendChild(n); });
+      var awayText = make("span", "away-text", "Away: replies come to this phone");
+      var away = make("button", "away-button", "I'm away");
+      var bubble = make("div", "bubble");
+      var meta = make("span", "who");
+      var text = make("p", "said", "No message yet.");
+      var row = make("div", "controls");
+      var play = make("button", "play", "Play");
+      var stop = make("button", "stop", "Stop");
+      var note = make("p", "note");
+      [play, stop, away].forEach(function (b) { b.type = "button"; });
+      awayRow.appendChild(awayText);
+      awayRow.appendChild(away);
+      bubble.appendChild(meta);
+      bubble.appendChild(text);
+      row.appendChild(play);
+      row.appendChild(stop);
+      [bubble, row, note].forEach(function (n) { el.appendChild(n); });
 
       var last = null;            // the message shown
       var isAway = false;
@@ -111,8 +118,8 @@
         stop.disabled = !playing();
         away.disabled = !ctx.isConnected();
         away.textContent = isAway ? "I'm back" : "I'm away";
-        awayBanner.style.display = isAway ? "block" : "none";
-        [play, stop, away].forEach(function (b) { b.style.opacity = b.disabled ? "0.45" : "1"; });
+        awayText.style.display = isAway ? "" : "none";
+        awayRow.classList.toggle("on", isAway);
       }
 
       function show(rec) {

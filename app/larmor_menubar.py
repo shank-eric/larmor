@@ -192,6 +192,10 @@ class App(rumps.App):
         if self.bridge.running:
             self.bridge.stop()
         else:
+            verdict = self.bridge.firewall()
+            if not verdict.ok:                         # it would start, and no phone could reach it
+                rumps.alert("The phone can't reach Larmor", verdict.message)
+                return
             self.bridge.start()
         self.refresh()
 

@@ -130,9 +130,89 @@ install_uv() {
   curl -LsSf https://astral.sh/uv/install.sh | sh
 }
 
+# ── python ────────────────────────────────────────────────────────────────────
+# One Python for all of Larmor (MCP server, ear, engine, menu bar, phone bridge), pinned to
+# the patch. The macOS firewall remembers an app by its exact path, and uv puts each patch
+# at a new path, so an unplanned upgrade would silently cut the phone off. Upgrading on
+# purpose is in the README ("Python").
+#
+# uv's own build is the default. Its Python is ad-hoc signed, which is fine unless the
+# firewall blocks it: a "Block" entry, or a firewall managed by an MDM profile, where only
+# signed apps get through and nobody can click Allow. Then Larmor uses python.org's
+# installer build of the same minor version, which is signed, if it's installed. These
+# checks only read; nothing here changes a setting or asks for a password.
+PYTHON_VERSION="3.14.8"
+PYTHON_ORG="${LARMOR_PYTHON_ORG:-/Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14}"
+PYTHON_ORG_URL="https://www.python.org/downloads/macos/"
+FW_TOOL="${LARMOR_FW_TOOL:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
+FW_PROFILE="${LARMOR_FW_PROFILE:-/Library/Managed Preferences/com.apple.security.firewall.plist}"
+
+fw_entry() {  # the firewall's entry for one path: allow, block or none
+  { "$FW_TOOL" --listapps 2>/dev/null || true; } | awk -v want="$1" '
+    found { state = ($0 ~ /Allow incoming/) ? "allow" : (($0 ~ /Block incoming/) ? "block" : ""); exit }
+    { line = $0; sub(/^[ \t]*[0-9]+[ \t]*:[ \t]*/, "", line); sub(/[ \t]+$/, "", line)
+      if (line == want) { found = 1 } }
+    END { print (state == "" ? "none" : state) }'
+}
+
+fw_needs_signed() {  # true when uv's Python ($1) can't take incoming connections
+  if "$FW_TOOL" --getglobalstate 2>/dev/null | grep -q "State = 0"; then
+    return 1
+  fi
+  case "$(fw_entry "$1")" in
+    allow) return 1 ;;
+    block) return 0 ;;
+  esac
+  [ -e "$FW_PROFILE" ]
+}
+
+install_python() {
+  uv python install -q "$PYTHON_VERSION"
+}
+
+# pick_python: sets VENV_PYTHON (the interpreter .venv-app is built on) and PYTHON_NOTE
+# (one line for the user, or empty). Runs in the main shell, not in a step.
+pick_python() {
+  local uv_python
+  PYTHON_NOTE=""
+  if [ -n "${LARMOR_PYTHON:-}" ]; then
+    VENV_PYTHON="$LARMOR_PYTHON"
+    PYTHON_NOTE="Python from LARMOR_PYTHON: $VENV_PYTHON"
+    return
+  fi
+  uv_python="$(realpath "$(uv python find --managed-python "$PYTHON_VERSION")")"
+  VENV_PYTHON="$uv_python"
+  if ! fw_needs_signed "$uv_python"; then
+    return
+  fi
+  if [ -x "$PYTHON_ORG" ] && "$PYTHON_ORG" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 14))'; then
+    VENV_PYTHON="$PYTHON_ORG"
+    PYTHON_NOTE="Using python.org's Python 3.14: this Mac's firewall won't let uv's Python take the phone's connections"
+    return
+  fi
+  PYTHON_NOTE="This Mac's firewall won't let uv's Python take connections from a phone. Everything else works. For the phone, install Python 3.14 from $PYTHON_ORG_URL (it's signed), then run ./install.sh again"
+}
+
+venv_python() {  # the real interpreter an existing .venv-app runs on, or nothing
+  [ -x "$PY" ] && "$PY" -c 'import os, sys; print(os.path.realpath(sys._base_executable))' 2>/dev/null || true
+}
+
 install_runtime() {
-  [ -x "$PY" ] || uv venv -q --python 3.12 "$VENV"
+  local have
+  have="$(venv_python)"
+  if [ -n "$have" ] && [ "$have" != "$(realpath "$VENV_PYTHON")" ]; then
+    if [ "${LARMOR_REBUILD_VENV:-0}" = 1 ]; then
+      rm -rf "$VENV.old"
+      mv "$VENV" "$VENV.old"                 # kept until the next rebuild, for going back
+    else
+      echo "Keeping .venv-app on $have (this install would use $VENV_PYTHON)."
+      echo "To switch, run: LARMOR_REBUILD_VENV=1 ./install.sh"
+    fi
+  fi
+  [ -x "$PY" ] || uv venv -q --python "$VENV_PYTHON" "$VENV"
   VIRTUAL_ENV="$VENV" uv pip install -q -r "$DIR/requirements.txt"
+  # rumps' notifications need a bundle id next to the interpreter, or every one fails
+  [ -f "$VENV/bin/Info.plist" ] || /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string "rumps"' "$VENV/bin/Info.plist" >/dev/null
   chmod +x "$DIR/native/larmor_audio"
   xattr -d com.apple.quarantine "$DIR/native/larmor_audio" 2>/dev/null || true
 }
@@ -638,6 +718,9 @@ main() {
     step "Installing uv, the Python package manager" install_uv
     export PATH="$HOME/.local/bin:$PATH"
   fi
+  step "Getting Python $PYTHON_VERSION" install_python
+  pick_python
+  if [ -n "$PYTHON_NOTE" ]; then say "    ${D}· $PYTHON_NOTE${X}"; fi
   step "Setting up Python and the speech libraries (about 800 MB)" install_runtime
   step "Adding the menu-bar app (starts at login)" install_app
   if [ -n "$AGENTS" ]; then

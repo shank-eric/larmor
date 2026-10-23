@@ -1,9 +1,10 @@
 """The phone bridge as a menu-bar child: start it, stop it, and tell whether it's running.
 
-The bridge (larmor_phone.py) runs on its own Python, one the macOS firewall lets accept
-LAN connections. Which one comes from LARMOR_PHONE_BRIDGE_PYTHON, then "bridge_python"
-in ~/.larmor/phone.json, then the menu bar's own Python. Its output goes to
-~/.larmor/phone.log.
+The bridge (larmor_phone.py) runs on Larmor's own Python, the menu bar's (.venv-app).
+LARMOR_PHONE_BRIDGE_PYTHON or "bridge_python" in ~/.larmor/phone.json override it, for
+testing another Python. Its output goes to ~/.larmor/phone.log. Before starting it,
+firewall() says whether the macOS firewall will let that Python take the phone's
+connections (see firewall.py).
 
 A bridge started by hand counts as running too: the local sink port answers. Stop
 ends it as well, after checking that the process listening there is larmor_phone.py.
@@ -21,6 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
+import firewall  # noqa: E402
 import phone_contracts  # noqa: E402
 
 BRIDGE_SCRIPT = HERE / "larmor_phone.py"
@@ -78,6 +80,9 @@ class PhoneBridge:
     @property
     def ours(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def firewall(self) -> "firewall.Verdict":
+        return firewall.check(bridge_python(self.base))
 
     @property
     def running(self) -> bool:

@@ -1,5 +1,6 @@
-# Larmor runtime: MCP server + ear + engine + menu-bar app, one Python 3.12 venv.
-# Pinned to the set verified together on 9 Oct 2026 (Apple Silicon, macOS 27).
+# Larmor runtime: MCP server + ear + engine + menu-bar app + phone bridge, one Python 3.14
+# venv (install.sh pins the patch). Pinned to the set verified together on 9 Oct 2026
+# (Apple Silicon, macOS 27); the same pins resolve to wheels on 3.12, 3.13 and 3.14.
 mcp==2.3.0
 requests==2.34.2
 aiohttp==3.14.4
@@ -13,3 +14,4 @@ mlx-audio==0.4.4
 parakeet-mlx==0.5.2
 sentencepiece==0.2.2
 transformers==5.19.0
+cryptography==50.0.2   # phone bridge: Web Push encryption and VAPID signing

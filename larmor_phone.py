@@ -14,8 +14,10 @@ Rules baked in by the spike:
     worker is refused. phone/app.js registers the service worker on load and
     shows an "install the CA" banner when that fails (the "page is on a
     trusted cert" check). Agent A: keep that check when you build pairing.
-  * Python 3.9 compatible (the macOS firewall blocks uv's Python 3.12; the spike
-    ran on Apple's signed 3.9.6). Stdlib, aiohttp and cryptography only. Never
+  * Runs on Larmor's one Python (.venv-app). Whether the macOS firewall lets that
+    Python take LAN connections is checked before start (app/firewall.py, and
+    install.sh picks a signed python.org build when it must). Stdlib, aiohttp and
+    cryptography only, and still 3.9-compatible, which costs nothing. Never
     import larmor_ear, larmor_server or anything that loads speech models.
 
 Ownership of this file: Agent A fills the WS core (auth flow, binary frames).

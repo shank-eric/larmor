@@ -318,7 +318,8 @@ def build_payload(event: Dict[str, Any], config: Dict[str, Any],
 async def _deliver(subscription: Dict[str, Any], payload: Dict[str, Any],
                    base: Optional[Any], config: Optional[Dict[str, Any]],
                    timeout_s: float) -> str:
-    """One push. Returns "sent" (2xx), "gone" (404 or 410) or "failed"."""
+    """One push. Returns "sent" (2xx), "gone" (404 or 410, or 403 when the subscription was
+    made with another VAPID key, so it can never be reached) or "failed"."""
     clean = _valid_subscription(subscription)
     if clean is None:
         return "gone"
@@ -333,6 +334,8 @@ async def _deliver(subscription: Dict[str, Any], payload: Dict[str, Any],
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as http:
             async with http.post(clean["endpoint"], data=body, headers=headers) as resp:
                 if resp.status in (404, 410):
+                    return "gone"
+                if resp.status == 403 and "credentials" in (await resp.text()).lower():
                     return "gone"
                 return "sent" if 200 <= resp.status < 300 else "failed"
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError):

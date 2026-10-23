@@ -79,12 +79,13 @@
         }).then(function () { button.disabled = false; });
       }
 
-      // Called on every (re)connect: tell the bridge about the page, and re-send an existing
-      // subscription so the bridge recovers if its copy was lost.
+      // Called on every (re)connect: tell the bridge about the page, and re-send the
+      // subscription so the bridge recovers if its copy was lost. subscribe() also replaces
+      // a subscription made with another key, which the bridge's pushes can't reach.
       function onConnect() {
         sendVisible();
         if (!("Notification" in window) || Notification.permission !== "granted" || !ctx.swReady) { return; }
-        ctx.swReady.then(function (reg) { return reg.pushManager.getSubscription(); })
+        ctx.swReady.then(subscribe)
           .then(function (sub) { if (sub) { sendSubscription(sub); } })
           .catch(function () {});
       }

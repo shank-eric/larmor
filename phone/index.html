@@ -63,17 +63,22 @@
     color: var(--ink); border: 1px solid var(--line); font-size: 14px; }
   #away.on .away-button { background: var(--signal); color: #fff; border-color: transparent; }
 
-  /* Middle: the latest message, anchored low like a chat */
+  /* Middle: Claude's lines since the last turn, newest at the bottom like a chat */
   #player { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
-  /* The bubble sits low like a chat and scrolls itself when long, so Play and Stop stay in view. */
-  .bubble { margin-top: auto; min-height: 0; overflow-y: auto; background: var(--surface);
-    border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; max-width: 100%; }
-  .who { display: block; color: var(--wave); font-weight: 600; font-size: 12px; margin: 0 0 4px; min-height: 1.2em; }
+  .lines { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .lines > :first-child { margin-top: auto; }   /* sit low, and still scroll from the top when long */
+  .since { margin: 0; text-align: center; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .bubble { background: var(--surface); border: 1px solid var(--line); border-radius: 16px;
+    padding: 10px 12px 12px 14px; max-width: 100%; flex-shrink: 0; }
+  .bubble.playing { border-color: var(--wave); box-shadow: 0 0 0 1px var(--wave); }
+  .bubble-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 4px; }
+  .who { color: var(--wave); font-weight: 600; font-size: 12px; min-height: 1.2em; }
+  .line-play { padding: 5px 14px; border-radius: 999px; background: var(--wave); color: var(--bg);
+    font-weight: 600; font-size: 13px; }
   .said { margin: 0; font-size: 1.1rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .controls { display: flex; gap: 8px; }
   .controls button { flex: 1; min-height: 2.75rem; border-radius: 12px; background: var(--surface);
     color: var(--ink); border: 1px solid var(--line); }
-  .controls .play { background: var(--wave); color: var(--bg); border-color: transparent; font-weight: 600; }
   .note { margin: 0; min-height: 1.2em; font-size: 14px; color: var(--wave); }
 
   /* Bottom: hold to talk */
@@ -98,7 +103,7 @@
     <section id="notify" aria-label="Alerts"></section>
     <div id="away"></div>
   </header>
-  <main id="player" aria-label="Latest message" aria-live="polite"></main>
+  <main id="player" aria-label="Claude's lines since you last spoke" aria-live="polite"></main>
   <footer id="input" aria-label="Push to talk"></footer>
 </div>
 <!-- One script line per module so agents add or change lines in different places. -->

@@ -134,6 +134,33 @@ class SnapshotTests(RepliesBase):
         self.assertEqual((first["id"], first["status"], second["status"]), ("c", "queued", "spoken"))
         self.assertEqual(first["text"], "Hello there.")
 
+    def turn(self, wall, kind="turn"):
+        pc.append_jsonl(pc.turns_log_path(self.base), {"type": kind, "channel": "mic", "text": "hm",
+                                                        "is_turn_end": True, "wall_clock": wall})
+
+    async def test_snapshot_lists_the_lines_since_the_last_turn(self):
+        self.record("a", "Before.", pc.ST_SPOKEN, 10.0)
+        self.turn(15.0)
+        self.record("b", "After one.", pc.ST_SPOKEN, 20.0)
+        self.record("c", "After two.", pc.ST_QUEUED, 30.0)
+        _, snap = await self.phone()
+        self.assertEqual([line["id"] for line in snap["lines"]], ["b", "c"])
+        self.assertEqual(snap["last_turn"], 15.0)
+        self.assertEqual(snap["last"]["id"], "c")
+
+    async def test_snapshot_keeps_the_latest_line_when_nothing_is_newer_than_the_turn(self):
+        self.record("a", "Before.", pc.ST_SPOKEN, 10.0)
+        self.turn(15.0)
+        _, snap = await self.phone()
+        self.assertEqual([line["id"] for line in snap["lines"]], ["a"])
+
+    async def test_user_turns_are_pushed_and_barge_ins_are_not(self):
+        ws, _ = await self.phone()
+        self.turn(50.0, kind="bargein")
+        self.turn(60.0)
+        msg = await self.expect(ws, pc.S_TURN)
+        self.assertEqual(msg["wall"], 60.0)
+
     async def test_state_changes_are_pushed(self):
         await asyncio.sleep(0.2)                    # the watcher has asked the engine once
         ws, snap = await self.phone()

@@ -84,6 +84,30 @@ class RecordTests(TempBase):
         with self.assertRaises(pc.ContractError):
             pc.spoken_record("a", "x", status="bogus")
 
+    def test_lines_since_the_last_turn_or_else_the_latest_alone(self):
+        records = [pc.spoken_record("a", "one", wall=10), pc.spoken_record("c", "three", wall=30),
+                   pc.spoken_record("b", "two", wall=20),
+                   pc.spoken_record("b", "two", status=pc.ST_SPOKEN, wall=20)]
+        since = pc.lines_since(records, 15)
+        self.assertEqual([r["id"] for r in since], ["b", "c"])          # oldest first
+        self.assertEqual(since[0]["status"], pc.ST_SPOKEN)                # last line wins
+        self.assertEqual([r["id"] for r in pc.lines_since(records, 40)], ["c"])
+        self.assertEqual([r["id"] for r in pc.lines_since(records, None)], ["a", "b", "c"])
+        self.assertEqual([r["id"] for r in pc.lines_since(records, 0, keep=2)], ["b", "c"])
+        self.assertEqual(pc.lines_since([], 15), [])
+
+    def test_last_turn_wall_is_the_last_user_turn(self):
+        path = pc.turns_log_path(self.base)
+        self.assertIsNone(pc.last_turn_wall(self.base))
+        pc.append_jsonl(path, {"type": "turn", "channel": "mic", "text": "hi", "is_turn_end": True,
+                               "wall_clock": 100.0})
+        pc.append_jsonl(path, {"type": "turn", "channel": "phone", "text": "yo", "is_turn_end": True,
+                               "wall_clock": 200.0})
+        pc.append_jsonl(path, {"type": "bargein", "channel": "mic", "wall_clock": 300.0})
+        with open(str(path), "a") as f:
+            f.write('{"type": "turn", "wall_clock": 400')           # still being written
+        self.assertEqual(pc.last_turn_wall(self.base), 200.0)
+
     def test_notify_event(self):
         ev = pc.notify_event(pc.N_FINISHED, session_id="s", project="p", msg_id="m")
         self.assertEqual(ev["msg_id"], "m")

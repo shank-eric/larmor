@@ -1,7 +1,8 @@
 """Replies and the latest message.
 
-Tails spoken.jsonl and pushes each new record to the phone, sends the snapshot on
-connect, relays TTS audio from the ear's sink connection (127.0.0.1:<sink_port>/sink)
+Tails spoken.jsonl and pushes each new record to the phone, tails turns.jsonl and
+tells the phone when the user takes a turn (the page lists the lines since then), sends
+the snapshot on connect, relays TTS audio from the ear's sink connection (127.0.0.1:<sink_port>/sink)
 to the phone, and plays a stored message on request: from the audio cache when it is
 complete, else re-synthesized through the engine's /speak_stream. Also owns the page's
 pause, stop and away messages.
@@ -25,7 +26,7 @@ from aiohttp import WSMsgType, web
 import phone_contracts as pc
 
 ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")
-TAIL_POLL_S = 0.25          # spoken.jsonl
+TAIL_POLL_S = 0.25          # spoken.jsonl and turns.jsonl
 STATE_POLL_S = 1.0          # paused, away, route, session
 ENGINE_POLL_S = 5.0
 CACHE_CHUNK = pc.TTS_FRAME_BYTES * 5      # 100 ms per frame when playing from the cache
@@ -73,11 +74,14 @@ async def _broadcast(app: web.Application, type_: str, **fields: Any) -> None:
 
 # ------------------------------------------------------------- lifecycle ----
 async def start(app: web.Application) -> None:
-    """Tails spoken.jsonl (pushes each new record as `message`) and watches the state
-    files and the engine (pushes `state` when anything changes)."""
+    """Tails spoken.jsonl (pushes each new record as `message`) and turns.jsonl (pushes
+    each user turn as `turn`), and watches the state files and the engine (pushes `state`
+    when anything changes)."""
     st = _st(app)
     prune_cache(app["base"])
-    st.tasks = [asyncio.ensure_future(_tail(app)), asyncio.ensure_future(_watch(app))]
+    st.tasks = [asyncio.ensure_future(_follow(pc.spoken_log_path(app["base"]), _on_spoken, app)),
+                asyncio.ensure_future(_follow(pc.turns_log_path(app["base"]), _on_turn, app)),
+                asyncio.ensure_future(_watch(app))]
 
 
 async def stop(app: web.Application) -> None:
@@ -93,8 +97,20 @@ async def stop(app: web.Application) -> None:
         await ws.close()
 
 
-async def _tail(app: web.Application) -> None:
-    path = pc.spoken_log_path(app["base"])
+async def _on_spoken(app: web.Application, rec: Dict[str, Any]) -> None:
+    if all(k in rec for k in ("id", "text", "status")):
+        rec.pop("type", None)
+        rec.pop("v", None)
+        await _broadcast(app, pc.S_MESSAGE, **rec)
+
+
+async def _on_turn(app: web.Application, rec: Dict[str, Any]) -> None:
+    if pc.is_user_turn(rec):
+        await _broadcast(app, pc.S_TURN, wall=rec["wall_clock"])
+
+
+async def _follow(path: Any, on_record: Any, app: web.Application) -> None:
+    """Pass each JSON line appended to `path` to on_record(app, rec)."""
     try:
         pos = path.stat().st_size           # history arrives through the snapshot
     except OSError:
@@ -120,10 +136,8 @@ async def _tail(app: web.Application) -> None:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and all(k in rec for k in ("id", "text", "status")):
-                rec.pop("type", None)
-                rec.pop("v", None)
-                await _broadcast(app, pc.S_MESSAGE, **rec)
+            if isinstance(rec, dict):
+                await on_record(app, rec)
 
 
 async def _watch(app: web.Application) -> None:
@@ -175,9 +189,13 @@ def build_state(app: web.Application) -> Dict[str, Any]:
 
 
 def build_snapshot(app: web.Application) -> Dict[str, Any]:
-    """{last: the latest spoken record (last line per id wins) or None, state}."""
-    last = pc.latest_spoken(pc.read_jsonl(pc.spoken_log_path(app["base"])))
-    return {"last": last, "state": build_state(app)}
+    """{last: the latest spoken record (last line per id wins) or None, lines: the records
+    since the user's last turn (or the latest alone), last_turn: its wall time or None,
+    state}."""
+    records = pc.read_jsonl(pc.spoken_log_path(app["base"]))
+    last_turn = pc.last_turn_wall(app["base"])
+    return {"last": pc.latest_spoken(records), "lines": pc.lines_since(records, last_turn),
+            "last_turn": last_turn, "state": build_state(app)}
 
 
 async def _announce(app: web.Application) -> None:

@@ -51,7 +51,7 @@ CLIENT_TYPES = (C_HELLO, C_PTT_START, C_PTT_END, C_PTT_CANCEL, C_PLAY,
                 C_STOP, C_PAUSE, C_AWAY, C_PUSH_SUB, C_VISIBLE)
 
 # server to client
-S_SNAPSHOT = "snapshot"          # {last, state}
+S_SNAPSHOT = "snapshot"          # {last, state, lines?, last_turn?}
 S_STATE = "state"                # {owner, project, paused, away, engine, route}
 S_MESSAGE = "message"            # {...spoken record}
 S_HEARD = "heard"                # {id, text}
@@ -59,8 +59,9 @@ S_AUDIO_START = "audio_start"    # {msg_id, rate: 24000}
 S_AUDIO_END = "audio_end"        # {msg_id}
 S_FLUSH = "flush"                # {}
 S_ERROR = "error"                # {code}
+S_TURN = "turn"                  # {wall}  the user took a turn (Mac mic or phone)
 SERVER_TYPES = (S_SNAPSHOT, S_STATE, S_MESSAGE, S_HEARD, S_AUDIO_START,
-                S_AUDIO_END, S_FLUSH, S_ERROR)
+                S_AUDIO_END, S_FLUSH, S_ERROR, S_TURN)
 
 # Required fields per message type (beyond "type" and "v").
 CLIENT_FIELDS: Dict[str, tuple] = {
@@ -74,7 +75,7 @@ SERVER_FIELDS: Dict[str, tuple] = {
     S_MESSAGE: ("id", "text", "status"),
     S_HEARD: ("id", "text"),
     S_AUDIO_START: ("msg_id", "rate"), S_AUDIO_END: ("msg_id",),
-    S_FLUSH: (), S_ERROR: ("code",),
+    S_FLUSH: (), S_ERROR: ("code",), S_TURN: ("wall",),
 }
 
 # error codes the server may send
@@ -250,6 +251,19 @@ def last_by_id(records: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+LINES_KEEP = 20                  # the page shows at most this many lines since the last turn
+
+
+def lines_since(records: Iterable[Dict[str, Any]], since: Optional[float],
+                keep: int = LINES_KEEP) -> List[Dict[str, Any]]:
+    """The messages after the user's last turn (wall time `since`), oldest first, after
+    last-line-wins, at most `keep` of them. When there are none, the latest message alone,
+    so the page always holds the last thing Claude said."""
+    merged = sorted(last_by_id(records).values(), key=lambda r: r.get("wall") or 0)
+    newer = [r for r in merged if since is None or (r.get("wall") or 0) > since]
+    return (newer or merged[-1:])[-keep:]
+
+
 def latest_spoken(records: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The most recent message (by wall time) after last-line-wins."""
     merged = list(last_by_id(records).values())
@@ -353,6 +367,10 @@ def spoken_log_path(base: Optional[Any] = None) -> Path:
     return home(base) / "spoken.jsonl"
 
 
+def turns_log_path(base: Optional[Any] = None) -> Path:
+    return home(base) / "turns.jsonl"
+
+
 def spoken_dir(base: Optional[Any] = None) -> Path:
     return home(base) / "spoken"
 
@@ -421,6 +439,35 @@ def read_jsonl(path: Any) -> List[Dict[str, Any]]:
         if isinstance(rec, dict):
             out.append(rec)
     return out
+
+
+TURN_TAIL_BYTES = 256 * 1024     # turns.jsonl is long; the last turn is near its end
+
+
+def is_user_turn(rec: Any) -> bool:
+    """A finished turn by the user, from the Mac mic or the phone (not a barge-in)."""
+    return isinstance(rec, dict) and rec.get("type") == "turn" and rec.get("is_turn_end", True) \
+        and isinstance(rec.get("wall_clock"), (int, float))
+
+
+def last_turn_wall(base: Optional[Any] = None) -> Optional[float]:
+    """Wall time of the user's last turn in turns.jsonl, or None. Reads only its tail."""
+    path = turns_log_path(base)
+    try:
+        with open(str(path), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - TURN_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return None
+    for line in reversed(data.splitlines()):
+        try:
+            rec = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if is_user_turn(rec):
+            return float(rec["wall_clock"])
+    return None
 
 
 # --------------------------------------------------------------- config ----

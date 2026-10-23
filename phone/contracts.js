@@ -31,6 +31,7 @@
     S_AUDIO_END: "audio_end",
     S_FLUSH: "flush",
     S_ERROR: "error",
+    S_TURN: "turn",          // {wall}: the user took a turn; the page lists the lines since
 
     // error codes
     ERR_BAD_TOKEN: "bad_token",

@@ -1,6 +1,8 @@
-// Latest message, playback and the Away button.
-// The snapshot's last message shows on open with a Play button, and each new `message`
-// replaces it. audio_start / binary 24 kHz int16 frames / audio_end play through a small
+// Claude's lines since the user's last turn, playback and the Away button.
+// The snapshot's `lines` show on open, oldest first, each with its own Play button. Each new
+// `message` is added (or updates its line), and a `turn` (the user spoke, on the Mac or the
+// phone) starts the list over. With nothing newer than the last turn, the latest line stays,
+// so the page always holds the last thing Claude said. audio_start / binary 24 kHz int16 frames / audio_end play through a small
 // jitter buffer (buffers scheduled back to back on one AudioContext), and `flush` stops
 // everything scheduled at once. Chrome needs one tap before audio can play: the first tap
 // anywhere on the page unlocks it. A reply that arrives before that shows Play instead.
@@ -8,6 +10,7 @@
   "use strict";
   var C = window.LarmorContracts;
   var JITTER_S = 0.12;            // lead at the start of a stream, and after running dry
+  var LINES_KEEP = 20;            // as phone_contracts.LINES_KEEP
 
   var STATUS = {
     queued: "Speaking…",
@@ -20,8 +23,8 @@
 
   LarmorApp.register("player", {
     init: function (ctx) {
-      // The message, Play and Stop go in the middle region; the Away line and its button
-      // go at the top (index.html has the styles).
+      // The lines and Stop go in the middle region; the Away line and its button go at the
+      // top (index.html has the styles).
       var el = ctx.region("player");
       var awayRow = ctx.region("away");
       el.innerHTML = "";
@@ -34,23 +37,20 @@
       }
       var awayText = make("span", "away-text", "Away: replies come to this phone");
       var away = make("button", "away-button", "I'm away");
-      var bubble = make("div", "bubble");
-      var meta = make("span", "who");
-      var text = make("p", "said", "No message yet.");
+      var list = make("div", "lines");
       var row = make("div", "controls");
-      var play = make("button", "play", "Play");
       var stop = make("button", "stop", "Stop");
       var note = make("p", "note");
-      [play, stop, away].forEach(function (b) { b.type = "button"; });
+      [stop, away].forEach(function (b) { b.type = "button"; });
       awayRow.appendChild(awayText);
       awayRow.appendChild(away);
-      bubble.appendChild(meta);
-      bubble.appendChild(text);
-      row.appendChild(play);
       row.appendChild(stop);
-      [bubble, row, note].forEach(function (n) { el.appendChild(n); });
+      [list, row, note].forEach(function (n) { el.appendChild(n); });
 
-      var last = null;            // the message shown
+      var lines = [];             // spoken records the page knows, oldest first
+      var lastTurn = null;        // wall time of the user's last turn
+      var playingId = null;       // msg_id of the stream playing, or last played
+      var shownCount = 0;
       var isAway = false;
       var audio = null;           // AudioContext, made on the first tap
       var sources = [];           // scheduled AudioBufferSourceNodes
@@ -106,15 +106,45 @@
 
       function playing() { return sources.length > 0 || !!streaming; }
 
+      // The lines after the last turn, or the latest line alone when there are none.
+      function visibleLines() {
+        var newer = lines.filter(function (rec) {
+          return lastTurn === null || (rec.wall || 0) > lastTurn;
+        });
+        return newer.length ? newer : lines.slice(-1);
+      }
+
+      function lineNode(rec) {
+        var when = rec.wall ? new Date(rec.wall * 1000).toLocaleTimeString([], {
+          hour: "numeric", minute: "2-digit" }) : "";
+        var status = STATUS[rec.status] || "";
+        var bubble = make("div", "bubble");
+        var head = make("div", "bubble-head");
+        var meta = make("span", "who", [rec.project, when, status].filter(Boolean).join(" · "));
+        var play = make("button", "line-play", "Play");
+        play.type = "button";
+        play.disabled = !ctx.isConnected();
+        play.addEventListener("click", function () { playLine(rec.id); });
+        if (playing() && rec.id === playingId) { bubble.classList.add("playing"); }
+        head.appendChild(meta);
+        head.appendChild(play);
+        bubble.appendChild(head);
+        bubble.appendChild(make("p", "said", rec.text));
+        return bubble;
+      }
+
       function render() {
-        if (last) {
-          var when = last.wall ? new Date(last.wall * 1000).toLocaleTimeString([], {
-            hour: "numeric", minute: "2-digit" }) : "";
-          var status = STATUS[last.status] || "";
-          meta.textContent = [last.project, when, status].filter(Boolean).join(" · ");
-          text.textContent = last.text;
+        var shown = visibleLines();
+        var scrolled = list.scrollTop;
+        list.innerHTML = "";
+        if (!shown.length) {
+          list.appendChild(make("p", "since", "No message yet."));
+        } else if (shown.length > 1) {
+          list.appendChild(make("p", "since", shown.length + " lines since you last spoke"));
         }
-        play.disabled = !last || !ctx.isConnected();
+        shown.forEach(function (rec) { list.appendChild(lineNode(rec)); });
+        list.scrollTop = shown.length > shownCount ? list.scrollHeight : scrolled;   // a new line: show it
+        shownCount = shown.length;
         stop.disabled = !playing();
         away.disabled = !ctx.isConnected();
         away.textContent = isAway ? "I'm back" : "I'm away";
@@ -122,21 +152,27 @@
         awayRow.classList.toggle("on", isAway);
       }
 
-      function show(rec) {
-        if (!rec) { return; }
-        // The newest message wins; a status update for the shown one replaces it.
-        if (last && rec.id !== last.id && (rec.wall || 0) < (last.wall || 0)) { return; }
-        last = rec;
-        render();
+      // Add a line, or replace it when a status update for it arrives. Oldest first.
+      function upsert(rec) {
+        if (!rec || !rec.id) { return; }
+        var index = lines.findIndex(function (known) { return known.id === rec.id; });
+        if (index >= 0) {
+          lines[index] = rec;
+        } else {
+          lines.push(rec);
+          lines.sort(function (a, b) { return (a.wall || 0) - (b.wall || 0); });
+          if (lines.length > LINES_KEEP) { lines = lines.slice(-LINES_KEEP); }
+        }
       }
 
-      play.addEventListener("click", function () {
-        if (!last) { return; }
+      function playLine(msgId) {
         unlock();
         flush();
         say("");
-        ctx.send(C.C_PLAY, { msg_id: last.id });
-      });
+        playingId = msgId;
+        ctx.send(C.C_PLAY, { msg_id: msgId });
+        render();
+      }
       stop.addEventListener("click", function () {
         flush();
         streaming = null;
@@ -148,17 +184,21 @@
       });
 
       ctx.on(C.S_SNAPSHOT, function (msg) {
-        if (msg.last) { last = null; show(msg.last); }
+        lines = [];
+        (msg.lines || (msg.last ? [msg.last] : [])).forEach(upsert);
+        lastTurn = typeof msg.last_turn === "number" ? msg.last_turn : null;
         if (msg.state) { isAway = !!msg.state.away; }
         render();
       });
       ctx.on(C.S_STATE, function (msg) { isAway = !!msg.away; render(); });
-      ctx.on(C.S_MESSAGE, function (msg) { show(msg); });
+      ctx.on(C.S_MESSAGE, function (msg) { upsert(msg); render(); });
+      ctx.on(C.S_TURN, function (msg) { lastTurn = msg.wall; render(); });
 
       // One stream at a time: a new audio_start drops whatever was scheduled.
       ctx.on(C.S_AUDIO_START, function (msg) {
         flush();
         streaming = msg.msg_id;
+        playingId = msg.msg_id;
         rate = msg.rate || C.TTS_RATE;
         accepting = unlocked();
         if (!accepting) { say("New reply. Tap Play to hear it."); }

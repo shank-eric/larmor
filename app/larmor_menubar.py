@@ -134,9 +134,10 @@ class App(rumps.App):
         self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
         self.away_status = rumps.MenuItem("Away: off")
         self.away_end = rumps.MenuItem(away_menu.END_TITLE)
-        self.menu = [self.status, self.away_status, None, self.away_end, self.pause, self.toggle,
-                     self.bridge_item,
-                     rumps.MenuItem("Send feedback…", callback=self.on_feedback),
+        self.menu = [self.status,                                  # what Larmor is doing
+                     None, self.pause, self.toggle,                # voice
+                     None, self.away_status, self.away_end, self.bridge_item,   # phone and Away
+                     None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
         self.was_ready = None

@@ -7,6 +7,7 @@ server module is imported with HOME pointed at a temp dir, so ~/.larmor is never
 """
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -83,11 +84,21 @@ class SpeakTests(unittest.TestCase):
         self.addCleanup(self.ear_srv.server_close)
         self.addCleanup(self.ear_srv.shutdown)
         pc.write_json(srv.EAR_INFO, {"port": self.ear_srv.server_address[1], "pid": 1})
+        # Away's phone-bridge checks: ready, and a bridge that answers at once, unless a test says
+        saved_bridge = (srv.bridge_auto.readiness, srv._wait_bridge, srv.AWAY_BRIDGE_WAIT_S)
+        self.addCleanup(self._restore_bridge, saved_bridge)
+        self.real_wait_bridge = saved_bridge[1]
+        srv.bridge_auto.readiness = lambda base: (True, "")
+        srv._wait_bridge = lambda max_s: True
 
     @staticmethod
     def _restore(saved):
         (srv.ENGINE, srv._ear["proc"], ear.ENGINE, ear.PAUSED, ear.OUT, ear.ROUTER,
          ear.Control.mouth, ear.Control.audio) = saved
+
+    @staticmethod
+    def _restore_bridge(saved):
+        srv.bridge_auto.readiness, srv._wait_bridge, srv.AWAY_BRIDGE_WAIT_S = saved
 
     def statuses(self):
         recs = pc.read_jsonl(pc.spoken_log_path(self.home))
@@ -221,6 +232,49 @@ class SpeakTests(unittest.TestCase):
         self.wait_status(pc.ST_SPOKEN)
         self.assertGreater(self.mac.samples(), 0)
         self.assertEqual(self.phone.samples(), 0)
+
+    def test_set_away_refuses_when_the_phone_could_not_reach_the_mac(self):
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        srv.bridge_auto.readiness = lambda base: (False, "The Mac isn't on the phone's network.")
+        out = srv.set_away(True)
+        self.assertIn("not switched", out)
+        self.assertIn("isn't on the phone's network", out)
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_set_away_waits_for_the_bridge_the_menu_bar_starts(self):
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        self.phone.connected = True
+        srv._wait_bridge = self.real_wait_bridge
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        pc.write_json(pc.config_path(self.home), {"sink_port": port})
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+
+        def menu_bar_starts_it():
+            time.sleep(0.5)
+            listener.bind(("127.0.0.1", port))
+            listener.listen()
+
+        threading.Thread(target=menu_bar_starts_it, daemon=True).start()
+        started = time.time()
+        out = srv.set_away(True)
+        self.assertIn("away mode ON", out)
+        self.assertNotIn("didn't start", out)
+        self.assertGreater(time.time() - started, 0.4)
+
+    def test_set_away_says_when_no_bridge_starts_and_stays_away(self):
+        pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
+        srv._wait_bridge = self.real_wait_bridge
+        srv.AWAY_BRIDGE_WAIT_S = 0.3
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            pc.write_json(pc.config_path(self.home), {"sink_port": probe.getsockname()[1]})
+        out = srv.set_away(True)
+        self.assertIn("away mode ON", out)
+        self.assertIn("phone bridge didn't start", out)
+        self.assertTrue(pc.away_path(self.home).exists())
 
     def test_set_away_says_when_the_phone_page_is_closed(self):
         pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)

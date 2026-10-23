@@ -18,6 +18,7 @@ from pathlib import Path
 
 import rumps
 
+from bridge_auto import AwayAutostart
 from phone_bridge import PhoneBridge
 
 HERE = Path(__file__).resolve().parent.parent
@@ -127,6 +128,7 @@ class App(rumps.App):
         self.toggle = rumps.MenuItem("Stop engine", callback=self.on_toggle)
         self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
         self.bridge = PhoneBridge()
+        self.away_autostart = AwayAutostart(self.bridge, log=self.log)
         self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
         self.menu = [self.status, None, self.pause, self.toggle, self.bridge_item,
                      rumps.MenuItem("Send feedback…", callback=self.on_feedback),
@@ -136,8 +138,16 @@ class App(rumps.App):
         self.engine.start()
         rumps.Timer(self.refresh, 1).start()
 
+    @staticmethod
+    def log(*parts):
+        print(time.strftime("%H:%M:%S"), *parts, file=sys.stderr, flush=True)
+
     def refresh(self, _=None):
         self.engine.tick()
+        try:
+            self.away_autostart.tick()
+        except Exception as e:  # noqa: BLE001  (never take the menu bar down)
+            self.log("away autostart failed:", e)
         h = fetch_health()
         st = (h or {}).get("state") or ("starting" if self.engine.wanted else "stopped")
         paused = PAUSED.exists()

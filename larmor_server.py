@@ -27,6 +27,9 @@ from mcp.server import MCPServer
 
 import phone_contracts as pc
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
+import bridge_auto  # noqa: E402  (Away mode starts the phone bridge; see app/bridge_auto.py)
+
 HOME = Path(os.path.expanduser("~/.larmor"))
 HOME.mkdir(exist_ok=True)
 TURNS = HOME / "turns.jsonl"
@@ -53,6 +56,10 @@ MIC_LOADING_NOTE = ("voice loading: the microphone is reopening after a pause (a
 AWAY_SENT_NOTE = "away: sent to phone"
 AWAY_NOT_CONNECTED_NOTE = ("away: phone not connected, saved and notified. Not spoken. "
                            "Keep working; they'll see it on the phone page.")
+AWAY_BRIDGE_WAIT_S = 10.0                # the menu bar starts the bridge within a second or two
+AWAY_NOT_READY_NOTE = "not switched, voice stays on the Mac: {why} Tell the user."
+AWAY_NO_BRIDGE_NOTE = ("; but the phone bridge didn't start within {s:.0f} s (is the Larmor menu "
+                       "bar running? its log is ~/.larmor/phone.log), so the phone can't get them yet")
 AWAY_UNPAIRED_NOTE = ("not switched: the user's phone isn't paired yet, so voice stays on the Mac. "
                       "Tell them to pair it from the menu bar.")
 EAR_SCRIPT = str(Path(__file__).resolve().parent / "larmor_ear.py")
@@ -550,7 +557,9 @@ def set_away(on: bool) -> str:
 
     While away, every speak() line goes to their phone and the Mac's mic and speaker are
     released. Speak your one-line confirmation BEFORE calling set_away(True): this waits
-    for that line to finish on the Mac, then switches. Refused when no phone is paired.
+    for that line to finish on the Mac, then switches. It also starts the phone bridge, and
+    is refused, with the reason, when no phone is paired or the phone couldn't reach the Mac
+    (a firewall block, or the Mac isn't on the phone's home network).
 
     Nothing else ends Away: speech at the Mac may be the TV or someone else. Call
     set_away(False) when the user says they're back ("I'm back", "back at my desk"), then
@@ -564,15 +573,32 @@ def set_away(on: bool) -> str:
             return "away mode OFF: your lines play on the Mac again"
         if not pc.load_secrets(HOME).get("token_hash"):
             return AWAY_UNPAIRED_NOTE
+        ready, why = bridge_auto.readiness(HOME)
+        if not ready:
+            return AWAY_NOT_READY_NOTE.format(why=why)
         _wait_quiet(10)                          # let the confirmation finish on the Mac
         keep = bool(pc.load_config(HOME).get("keep_mac_mic"))
         pc.write_json(pc.away_path(HOME), pc.away_record(True, by="voice", keep_mac_mic=keep))
         _metric("away", on=True)
         out = "away mode ON: your lines now go to the user's phone"
+        if not _wait_bridge(AWAY_BRIDGE_WAIT_S):
+            return out + AWAY_NO_BRIDGE_NOTE.format(s=AWAY_BRIDGE_WAIT_S)
         if not _ear_phone_connected():
             out += (". The phone page isn't connected right now, so lines are saved and they're "
                     "notified until it is")
         return out
+
+
+def _wait_bridge(max_s: float) -> bool:
+    """Wait for the phone bridge's local port to answer (the menu bar starts it on Away)."""
+    bridge = bridge_auto.phone_bridge.PhoneBridge(HOME)
+    end = time.time() + max_s
+    while True:
+        if bridge.running:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.2)
 
 
 def _wait_ear_back(max_s: float) -> None:

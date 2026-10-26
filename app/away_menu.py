@@ -2,7 +2,8 @@
 
 The state comes from ~/.larmor/away, the flag set_away(), the phone's "I'm away" button and
 this menu all write (phone_contracts.read_away): on or off, since when, and who set it.
-Ending Away here does what the phone's "I'm back" button does: it removes the flag. The ear
+Turning it on here makes the checks set_away(True) makes (bridge_auto.away_blocker) and
+writes the flag. Turning it off does what the phone's "I'm back" button does: it removes the flag. The ear
 then moves replies back to the Mac, and the agent isn't told (it just finds its next line
 plays on the Mac).
 
@@ -17,11 +18,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import bridge_auto  # noqa: E402
 import phone_contracts  # noqa: E402
 
 AWAY_SYMBOL = "iphone.radiowaves.left.and.right"
 SHOWS_AWAY = ("ready", "unloaded")            # engine states where the Away icon replaces the waveform
-END_TITLE = "I'm back (end Away)"
+TURN_ON_TITLE = "Turn on phone mode"
+TURN_OFF_TITLE = "Phone mode on, turn off"
 SET_BY = {"voice": "by voice", "phone": "from the phone", "menu": "from the menu",
           "typing": "by typing"}
 
@@ -42,6 +45,23 @@ def status_line(away: dict, bridge_running: bool) -> str:
     where = ("replies go to your phone" if bridge_running
              else "phone bridge not running, replies are saved")
     return "Away: on since %s %s, %s" % (since, SET_BY.get(away["by"], ""), where)
+
+
+def toggle_title(away_on: bool) -> str:
+    return TURN_OFF_TITLE if away_on else TURN_ON_TITLE
+
+
+def start_away(base=None) -> str:
+    """Turn Away on from the menu, with the checks set_away(True) makes. Returns "" when it
+    is on (the menu bar's AwayAutostart then starts the bridge within a second), otherwise
+    why it wasn't: the phone isn't paired, the firewall would block the bridge, or the Mac
+    isn't on the network the phone was set up on."""
+    blocked = bridge_auto.away_blocker(base)
+    if blocked:
+        why = blocked[1]
+        return why + " Pair it first." if blocked[0] == bridge_auto.UNPAIRED else why
+    bridge_auto.write_away(base, by="menu")
+    return ""
 
 
 def end_away(base=None) -> None:

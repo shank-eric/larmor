@@ -40,7 +40,7 @@ class MenuLayoutTests(unittest.TestCase):
         self.assertEqual(titles, [
             "Starting engine…",
             "---", "Pause voice", "Stop engine",
-            "---", "Away: off", "I'm back (end Away)", "Start phone bridge",
+            "---", "Away: off", "Turn on phone mode", "Start phone bridge",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
         ])

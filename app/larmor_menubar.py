@@ -133,10 +133,10 @@ class App(rumps.App):
         self.away_autostart = AwayAutostart(self.bridge, log=self.log)
         self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
         self.away_status = rumps.MenuItem("Away: off")
-        self.away_end = rumps.MenuItem(away_menu.END_TITLE)
+        self.away_toggle = rumps.MenuItem(away_menu.TURN_ON_TITLE, callback=self.on_away_toggle)
         self.menu = [self.status,                                  # what Larmor is doing
                      None, self.pause, self.toggle,                # voice
-                     None, self.away_status, self.away_end, self.bridge_item,   # phone and Away
+                     None, self.away_status, self.away_toggle, self.bridge_item,   # phone and Away
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
@@ -169,7 +169,7 @@ class App(rumps.App):
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
         self.bridge_item.title = "Stop phone bridge" if bridge_running else "Start phone bridge"
         self.away_status.title = away_menu.status_line(away, bridge_running)
-        self.away_end.set_callback(self.on_end_away if away["on"] else None)   # greyed out when off
+        self.away_toggle.title = away_menu.toggle_title(away["on"])
         ready = st == "ready"
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
@@ -220,9 +220,16 @@ class App(rumps.App):
             self.bridge.start()
         self.refresh()
 
-    def on_end_away(self, _):
-        """Same as the phone's "I'm back": replies move back to the Mac."""
-        away_menu.end_away()
+    def on_away_toggle(self, _):
+        """On: the checks and flag set_away(True) uses, and a refusal says why. Off: the
+        phone's "I'm back", so replies move back to the Mac. The title follows the flag on
+        refresh, so it also changes when the agent or the phone sets it."""
+        if phone_contracts.read_away()["on"]:
+            away_menu.end_away()
+        else:
+            why = away_menu.start_away()
+            if why:
+                rumps.alert("Phone mode didn't start", why)
         self.refresh()
 
     def on_feedback(self, _):

@@ -571,14 +571,12 @@ def set_away(on: bool) -> str:
             _wait_ear_back(1.0)                  # so the next speak() already plays on the Mac
             _metric("away", on=False)
             return "away mode OFF: your lines play on the Mac again"
-        if not pc.load_secrets(HOME).get("token_hash"):
-            return AWAY_UNPAIRED_NOTE
-        ready, why = bridge_auto.readiness(HOME)
-        if not ready:
-            return AWAY_NOT_READY_NOTE.format(why=why)
+        blocked = bridge_auto.away_blocker(HOME)
+        if blocked:
+            kind, why = blocked
+            return AWAY_UNPAIRED_NOTE if kind == bridge_auto.UNPAIRED else AWAY_NOT_READY_NOTE.format(why=why)
         _wait_quiet(10)                          # let the confirmation finish on the Mac
-        keep = bool(pc.load_config(HOME).get("keep_mac_mic"))
-        pc.write_json(pc.away_path(HOME), pc.away_record(True, by="voice", keep_mac_mic=keep))
+        bridge_auto.write_away(HOME, by="voice")
         _metric("away", on=True)
         out = "away mode ON: your lines now go to the user's phone"
         if not _wait_bridge(AWAY_BRIDGE_WAIT_S):

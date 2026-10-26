@@ -67,6 +67,27 @@ def readiness(base=None, ips=local_ips):
     return True, ""
 
 
+UNPAIRED = "unpaired"
+NOT_READY = "not_ready"
+UNPAIRED_WHY = "The phone isn't paired yet."
+
+
+def away_blocker(base=None):
+    """None when Away can start, else (UNPAIRED or NOT_READY, why). The one check behind
+    set_away(True) (larmor_server.py) and the menu bar's "Turn on phone mode"."""
+    if not phone_contracts.load_secrets(base).get("token_hash"):
+        return UNPAIRED, UNPAIRED_WHY
+    ok, why = readiness(base)
+    return (None if ok else (NOT_READY, why))
+
+
+def write_away(base=None, by: str = "voice") -> None:
+    """Turn Away on: the flag the ear, the menu bar and the phone page all read."""
+    keep = bool(phone_contracts.load_config(base).get("keep_mac_mic"))
+    phone_contracts.write_json(phone_contracts.away_path(base),
+                               phone_contracts.away_record(True, by=by, keep_mac_mic=keep))
+
+
 class AwayAutostart:
     """The menu bar's half: start the bridge when Away begins, stop it a while after."""
 

@@ -40,9 +40,16 @@ class MenuLayoutTests(unittest.TestCase):
         self.assertEqual(titles, [
             "Starting engine…",
             "---", "Pause voice", "Stop engine",
-            "---", "Away: off", "Turn on phone mode", "Start phone bridge",
+            "---", "Phone",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
+        ])
+        phone = app.menu["Phone"]
+        subtitles = ["---" if type(item).__name__ == "SeparatorMenuItem" else item.title
+                     for item in phone.values()]
+        self.assertEqual(subtitles, [
+            "No phone paired", "Pair phone…", "Forget phones…",
+            "---", "Away: off", "Turn on phone mode", "Start phone bridge",
         ])
 
 

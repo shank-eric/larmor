@@ -20,6 +20,7 @@ import rumps
 
 import away_menu
 import phone_contracts
+import phone_menu
 from bridge_auto import AwayAutostart
 from phone_bridge import PhoneBridge
 
@@ -131,12 +132,19 @@ class App(rumps.App):
         self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
         self.bridge = PhoneBridge()
         self.away_autostart = AwayAutostart(self.bridge, log=self.log)
+        self.pair_window = None                    # made on first use: it needs AppKit's UI
         self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
         self.away_status = rumps.MenuItem("Away: off")
         self.away_toggle = rumps.MenuItem(away_menu.TURN_ON_TITLE, callback=self.on_away_toggle)
+        self.phone_status = rumps.MenuItem("No phone paired")
+        self.phone_menu = rumps.MenuItem(phone_menu.SUBMENU_TITLE)
+        for item in (self.phone_status, rumps.MenuItem(phone_menu.PAIR_TITLE, callback=self.on_pair),
+                     rumps.MenuItem(phone_menu.FORGET_TITLE, callback=self.on_forget), None,
+                     self.away_status, self.away_toggle, self.bridge_item):
+            self.phone_menu.add(rumps.separator if item is None else item)
         self.menu = [self.status,                                  # what Larmor is doing
                      None, self.pause, self.toggle,                # voice
-                     None, self.away_status, self.away_toggle, self.bridge_item,   # phone and Away
+                     None, self.phone_menu,                         # phone: pairing, Away, bridge
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
@@ -170,6 +178,7 @@ class App(rumps.App):
         self.bridge_item.title = "Stop phone bridge" if bridge_running else "Start phone bridge"
         self.away_status.title = away_menu.status_line(away, bridge_running)
         self.away_toggle.title = away_menu.toggle_title(away["on"])
+        self.phone_status.title = phone_menu.status_line(phone_menu.is_paired(), bridge_running)
         ready = st == "ready"
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
@@ -232,6 +241,44 @@ class App(rumps.App):
                 rumps.alert("Phone mode didn't start", why)
         self.refresh()
 
+    def on_pair(self, _):
+        """Shows the pairing QR. Opening it rotates the token, so phones paired before must pair
+        again, and the window says so. Checked first (firewall, network), so a pairing that
+        couldn't work doesn't lock out the phones that do. Starts the bridge the way Away does.
+        The URL holds the token: it goes to the window and nowhere else, never to the log."""
+        why = phone_menu.pair_blocker(self.bridge.running)
+        if why:
+            rumps.alert("The phone can't reach Larmor", why)
+            return
+        try:
+            if not self.bridge.running:
+                self.bridge.start()
+            url = phone_menu.new_pairing()
+            png = phone_menu.qr_png(url)
+            if self.pair_window is None:
+                from pair_window import PairWindow
+                self.pair_window = PairWindow()
+            self.pair_window.show(url, png, (phone_menu.SCAN_NOTE, phone_menu.REPAIR_NOTE))
+        except Exception as e:  # noqa: BLE001  (never put the url in the message)
+            self.log("pair phone failed:", type(e).__name__)
+            rumps.alert("Couldn't show the pairing code", "Try again. (%s)" % type(e).__name__)
+        self.refresh()
+
+    def on_forget(self, _):
+        """Rotates the token and shows no QR, after a confirm. Every phone paired before is
+        refused at its next hello; a Pair window still open is closed, its code is dead."""
+        if not rumps.alert(phone_menu.FORGET_TITLE_TEXT, phone_menu.FORGET_TEXT,
+                           ok="Forget phones", cancel="Cancel"):
+            return
+        phone_menu.forget_phones()
+        if self.pair_window is not None:
+            self.pair_window.close()
+        try:
+            rumps.notification("Larmor", "Phones forgotten", phone_menu.FORGOTTEN_TEXT)
+        except RuntimeError:                           # no Info.plist next to the venv's python
+            rumps.alert("Phones forgotten", phone_menu.FORGOTTEN_TEXT)
+        self.refresh()
+
     def on_feedback(self, _):
         """The user writes it and presses Send; nothing is sent otherwise."""
         w = rumps.Window(message="What's working, what isn't? It goes straight to the person building Larmor.",
@@ -259,6 +306,8 @@ class App(rumps.App):
 
     def on_quit(self, _):
         self.engine.stop()
+        if self.pair_window is not None:
+            self.pair_window.close()
         if self.bridge.ours:                           # one started by hand keeps running
             self.bridge.stop()
         rumps.quit_application()

@@ -305,7 +305,7 @@ class MainRunTests(unittest.TestCase):
                          [("drop", False, TRANSCRIPT)])
 
     def test_gate_on_lets_a_matching_turn_through_with_one_speaker_line(self):
-        turns, _ = self.gate_run("on", -2.0)
+        turns, _ = self.gate_run("on", -2.0, cluster_threshold=-2.0)
         self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
         lines = self.speaker_lines(kind="windows")
         self.assertEqual([line["gate"] for line in lines if "kind" not in line], ["pass"])

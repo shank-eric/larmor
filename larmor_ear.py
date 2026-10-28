@@ -30,7 +30,8 @@ dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off. LARMOR_SPEAKER_GATE=on|aw
 and makes barge-in check the voice against the voiceprint before pausing a reply (see Barge).
 With the gate on, a segment is also scored in windows (speaker_log.TurnWindows): a long turn that mixes
 the user with a TV is split and only the user's stretches are transcribed, and a run of other voices
-counts as a pause for turn end, so a TV that never goes quiet can't hold a turn open.
+counts as a pause for turn end, so a TV that never goes quiet can't hold a turn open. The windows are
+also clustered into speakers, so a TV voice whose single windows score like the user is still cut.
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
@@ -1296,7 +1297,8 @@ def main():
         if res.get("emit"):
             emitted = emit_turn(res["text"], res["audio"], res["wall"], interrupted, checked=True)
         else:
-            log("Mac-mic turn dropped, not the user's voice (speaker windows)")
+            log("Mac-mic turn dropped, not the user's voice (speaker windows%s)"
+                % (", clusters " + res["clusters"] if res.get("clusters") else ""))
         speaker.after_turn(res["job"], emitted)
 
     def new_segment_windows(first_frames):

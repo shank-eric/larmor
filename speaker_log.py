@@ -34,6 +34,11 @@ emitted, the cut audio is transcribed in the background, when no turn is being t
 `cut_text` (`log_cut_text`, default true) on a speaker.jsonl line with "kind": "windows". `window_threshold`
 defaults to the turn threshold. `save_audio` (default false) keeps the last TURN_AUDIO_KEEP gated turns'
 audio and window scores in ~/.larmor/turn-audio/ for replaying offline.
+Clusters (on unless "cluster": false): the windows of a turn are also grouped into speakers by their
+embeddings (cluster_windows, average linkage on cosine, `cluster_link` default 0.30), and a speaker of at
+least CLUSTER_MIN windows whose mean window score is under `cluster_threshold` (default 0.38) is cut as a
+whole, however its single windows score. Smaller clusters keep the per-window rule. Clustering only ever
+labels more windows as other voices, never fewer, both live (turn end, trimming) and in plan_turn.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -87,6 +92,9 @@ IGNORE_CHUNK_S = 6.0              # a segment of only other voices is trimmed th
 AFTER_QUEUE = 8                   # turns waiting for their after-turn work; more are skipped
 TURN_AUDIO_DIR = "turn-audio"
 TURN_AUDIO_KEEP = 30              # save_audio keeps this many turns
+CLUSTER_MIN = 3                   # windows a cluster needs to count as a speaker
+CLUSTER_THRESHOLD = 0.38          # a speaker's mean window score under this is other voices (`cluster_threshold`)
+CLUSTER_LINK = 0.30               # clusters less alike than this on average stay apart (`cluster_link`)
 QUIET, UNKNOWN = "quiet", "unknown"
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
@@ -245,6 +253,7 @@ class SpeakerLog:
 
         min_s = number(body.get("min_s"), SHADOW_MIN_SPEECH_S)
         drop_min_s = number(body.get("drop_min_s"), DROP_MIN_S)
+        link = number(body.get("cluster_link"), CLUSTER_LINK)
         return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
@@ -253,7 +262,10 @@ class SpeakerLog:
                 "drop_min_s": drop_min_s if drop_min_s > 0 else DROP_MIN_S,
                 "end_on_other": flag(body.get("end_on_other"), True),
                 "log_cut_text": flag(body.get("log_cut_text"), True),
-                "save_audio": flag(body.get("save_audio"), False)}
+                "save_audio": flag(body.get("save_audio"), False),
+                "cluster": flag(body.get("cluster"), True),
+                "cluster_threshold": number(body.get("cluster_threshold"), CLUSTER_THRESHOLD),
+                "cluster_link": link if -1.0 <= link <= 1.0 else CLUSTER_LINK}
 
     def gate_settings(self):
         """(mode, threshold override or None)."""
@@ -364,25 +376,32 @@ class SpeakerLog:
     def window_score(self, audio: np.ndarray):
         """One window's cosine score, QUIET when there's too little audio after trimming, or
         UNKNOWN with no voiceprint or on an error."""
+        score, embed_ms, _ = self.window_embed(audio)
+        return score, embed_ms
+
+    def window_embed(self, audio: np.ndarray):
+        """(score, embed_ms, vector) of one window: window_score plus its embedding, None when it
+        wasn't scored. The vector stays in memory for clustering and is never logged."""
         try:
             speech = trim_quiet(audio)
             if len(speech) < BARGE_MIN_AUDIO_S * SAMPLE_RATE:
-                return QUIET, None
+                return QUIET, None, None
             voiceprint = self._load_voiceprint()
             if voiceprint is None:
-                return UNKNOWN, None
+                return UNKNOWN, None, None
             started = time.perf_counter()
             vector = self.embedder(speech)
-            return float(np.dot(vector, voiceprint[0])), (time.perf_counter() - started) * 1000
+            return (float(np.dot(vector, voiceprint[0])), (time.perf_counter() - started) * 1000,
+                    np.asarray(vector, dtype=np.float64))
         except Exception as e:  # noqa: BLE001  (never take the ear down)
             self.log("speaker windows: a window failed:", e)
-            return UNKNOWN, None
+            return UNKNOWN, None, None
 
     def _window_work(self):
         while True:
             windows, start, audio = self.windows.get()
-            score, embed_ms = self.window_score(audio)
-            windows._result(start, score, embed_ms)
+            score, embed_ms, vector = self.window_embed(audio)
+            windows._result(start, score, embed_ms, vector)
 
     def decide(self, windows: "TurnWindows", audio: np.ndarray, probs, transcribe, on_other=False) -> dict:
         """The speaker decision for one candidate turn, made on the candidate's own thread (never
@@ -395,7 +414,14 @@ class SpeakerLog:
         them at its end is cut however short."""
         n = len(audio) // windows.frame
         windows.wait(WINDOW_WAIT_S)
-        listed = windows.listed(n, tail_audio=audio)
+        vectors = {} if windows.cluster else None
+        listed = windows.listed(n, tail_audio=audio, vectors=vectors)
+        clusters = None
+        if vectors is not None:
+            started = time.perf_counter()
+            listed, clusters = windows.clustered(listed, vectors)
+            if clusters is not None:
+                clusters["cluster_ms"] = round((time.perf_counter() - started) * 1000, 2)
         probs = list(probs[:n])
         plan = plan_turn(n, windows.hop, listed, probs, windows.threshold, windows.drop_min_s, windows.frame,
                          cut_end=on_other)
@@ -416,17 +442,19 @@ class SpeakerLog:
             text = transcribe(kept)
         wall = time.time()
         scores = " ".join("%.2f" % w[2] if isinstance(w[2], float) else w[2][0] for w in listed)
-        summary = ("speaker windows: %s, kept %.1f of %.1f s%s (threshold %.2f, windows %s)"
+        described = describe_clusters(clusters)
+        summary = ("speaker windows: %s, kept %.1f of %.1f s%s (threshold %.2f, windows %s%s)"
                    % (plan["outcome"].upper() if plan["outcome"] == "drop" else plan["outcome"],
                       plan["kept_s"], n * frame / SAMPLE_RATE,
                       ", cut %d run%s" % (len(plan["cuts"]), "" if len(plan["cuts"]) == 1 else "s")
-                      if plan["outcome"] == "split" else "", windows.threshold, scores))
+                      if plan["outcome"] == "split" else "", windows.threshold, scores,
+                      ", clusters " + described if described else ""))
         return {"text": text, "emit": plan["outcome"] != "drop" and bool(text), "audio": kept, "wall": wall,
-                "summary": summary,
+                "summary": summary, "clusters": described,
                 "job": {"kind": "windows", "audio": audio, "kept": kept, "wall": wall, "text": text,
                         "plan": plan, "listed": listed, "probs": probs, "frame": frame,
                         "threshold": windows.threshold, "config": windows.config,
-                        "embed_ms": list(windows.embed_ms)}}
+                        "embed_ms": list(windows.embed_ms), "clusters": clusters}}
 
     def ignored(self, audio: np.ndarray, frame: int, config: dict) -> None:
         """A stretch of a segment that only ever scored as other voices, trimmed by the ear."""
@@ -486,10 +514,14 @@ class SpeakerLog:
             self._append(line)
             return
         plan = job["plan"]
+        clusters = job.get("clusters")
         cut_text = ""
         if config["log_cut_text"] and plan["cuts"]:
             cut_text = self._cut_text(audio, plan["cuts"], frame)
-            if cut_text:
+            if plan["outcome"] == "drop":       # a dropped turn's words, so a wrong drop shows
+                self.log("speaker windows: dropped turn said: %r%s"
+                         % (cut_text[:120], " (clusters %s)" % describe_clusters(clusters) if clusters else ""))
+            elif cut_text:
                 self.log("speaker windows: cut: %r" % cut_text[:80])
         # The turn's own line, as the whole-turn gate writes it, so readiness keeps counting
         # turns: from the kept audio for a pass or a split, from all of it for a drop.
@@ -507,12 +539,17 @@ class SpeakerLog:
                 "emitted": job.get("emitted", True), "threshold": job["threshold"],
                 "drop_min_s": config["drop_min_s"], "speech_s": round(len(audio) / SAMPLE_RATE, 2),
                 "kept_s": plan["kept_s"], "cut_s": plan["cut_s"],
-                "windows": [[round(start * fs, 2), round(size * fs, 2),
-                             round(score, 4) if isinstance(score, float) else score]
-                            for start, size, score in job["listed"]],
+                "windows": [[round(w[0] * fs, 2), round(w[1] * fs, 2),
+                             round(w[2], 4) if isinstance(w[2], float) else w[2]]
+                            + ([clusters["ids"][index]] if clusters else [])
+                            for index, w in enumerate(job["listed"])],
                 "keep": [[round(lo * fs, 2), round(hi * fs, 2)] for lo, hi in plan["keep"]],
                 "cuts": [[round(lo * fs, 2), round(hi * fs, 2)] for lo, hi in plan["cuts"]],
                 "text": job["text"]}
+        if clusters:
+            line.update(clusters=clusters["clusters"], cluster_link_max=clusters["link_max"],
+                        cluster_ms=clusters.get("cluster_ms"), cluster_threshold=config["cluster_threshold"],
+                        cluster_link=config["cluster_link"])
         if job["embed_ms"]:
             line["embed_ms"] = round(float(np.median(job["embed_ms"])), 1)
         if config["log_cut_text"]:
@@ -659,33 +696,37 @@ def _label(score, threshold):
 
 def plan_turn(n_frames, hop, windows, probs, threshold, drop_min_s=DROP_MIN_S, frame=512, cut_end=False):
     """Split one turn of `n_frames` frames by its windows. `windows` is [(start, size, score)] in
-    frames, score a float, QUIET or UNKNOWN. None means windows can't judge it (no full window, or
-    nothing voiced was scored) and the whole-turn gate should. Otherwise {outcome, slots, keep,
-    cuts, kept_s, cut_s}, with keep and cuts as [(lo, hi)] frame ranges.
+    frames, score a float, QUIET or UNKNOWN, optionally with a fourth field: the window's label
+    ("user" or "other") when clusters decided it, used in place of the threshold. None means
+    windows can't judge it (no full window, or nothing voiced was scored) and the whole-turn gate
+    should. Otherwise {outcome, slots, keep, cuts, kept_s, cut_s}, with keep and cuts as [(lo, hi)]
+    frame ranges.
 
-    The turn is cut into `hop`-long slots. A slot takes the best score of the windows covering at
-    least half of it, so a word across a window edge is credited by the window holding more of it.
-    It is "user" at or above the threshold, "other" below, "quiet" with only quiet windows and
-    "unknown" with an unknown or no window (treated as the user's). A run of other and quiet slots
+    The turn is cut into `hop`-long slots. A slot takes the best of the windows covering at least
+    half of it, so a word across a window edge is credited by the window holding more of it. It is
+    "user" when one of them is the user's (at or above the threshold, or labelled so), "other"
+    otherwise, "quiet" with only quiet windows and "unknown" with an unknown or no window (treated
+    as the user's). A run of other and quiet slots
     is cut only when it holds `drop_min_s` of other slots; shorter dips stay. Each cut that borders
     kept audio starts CUT_PAD_S inside the run and moves to the quietest frame within CUT_SNAP_S.
     With cut_end (the turn ended on other voices), the run at the very end is cut whatever its
     length. Outcome: "drop" when no slot is the user's (or unknown), "pass" when nothing is cut,
     else "split"."""
     fs = frame / SAMPLE_RATE
-    if n_frames <= 0 or not any(start + size <= n_frames for start, size, _ in windows):
+    if n_frames <= 0 or not any(w[0] + w[1] <= n_frames for w in windows):
         return None
     slots = []
     for k in range(int(math.ceil(n_frames / hop))):
         lo, hi = k * hop, min(n_frames, (k + 1) * hop)
-        cover = [score for start, size, score in windows
-                 if min(hi, start + size) - max(lo, start) >= (hi - lo) / 2.0]
+        covering = [w for w in windows if min(hi, w[0] + w[1]) - max(lo, w[0]) >= (hi - lo) / 2.0]
+        cover = [w[2] for w in covering]
         numbers = [score for score in cover if isinstance(score, float)]
         if not cover or UNKNOWN in cover:
             slots.append((lo, hi, UNKNOWN, max(numbers) if numbers else None))
         elif numbers:
-            best = max(numbers)
-            slots.append((lo, hi, _label(best, threshold), best))
+            labels = [w[3] if len(w) > 3 and w[3] else _label(w[2], threshold)
+                      for w in covering if isinstance(w[2], float)]
+            slots.append((lo, hi, "user" if "user" in labels else "other", max(numbers)))
         else:
             slots.append((lo, hi, QUIET, None))
     labels = [slot[2] for slot in slots]
@@ -744,6 +785,73 @@ def plan_turn(n_frames, hop, windows, probs, threshold, drop_min_s=DROP_MIN_S, f
             "cuts": cuts, "kept_s": round(kept * fs, 2), "cut_s": round((n_frames - kept) * fs, 2)}
 
 
+def cluster_windows(vectors, link=CLUSTER_LINK):
+    """Group window embeddings into speakers: average-linkage agglomerative clustering on cosine
+    similarity, merging the two most alike clusters while their mean pairwise similarity is at least
+    `link`. Ties go to the lowest index, so the result is deterministic. Returns (ids, link_max): a
+    cluster id per window, numbered in order of each cluster's first window, and the highest mean
+    similarity left between two final clusters (None for one cluster)."""
+    vectors = np.asarray(vectors, dtype=np.float64)
+    count = len(vectors)
+    if count == 0:
+        return [], None
+    vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+    sums = vectors @ vectors.T          # sums[a, b]: the summed similarity of clusters a and b
+    sizes = np.ones(count)
+    owner = list(range(count))
+    active = list(range(count))
+    link_max = None
+    while len(active) > 1:
+        index = np.asarray(active)
+        mean = sums[np.ix_(index, index)] / np.outer(sizes[index], sizes[index])
+        np.fill_diagonal(mean, -np.inf)
+        flat = int(np.argmax(mean))
+        i, j = divmod(flat, len(index))
+        if mean[i, j] < link:
+            link_max = float(mean[i, j])
+            break
+        a, b = int(index[min(i, j)]), int(index[max(i, j)])
+        sums[a, :] += sums[b, :]
+        sums[:, a] += sums[:, b]
+        sizes[a] += sizes[b]
+        active.remove(b)
+        owner = [a if o == b else o for o in owner]
+    order = {}
+    for o in owner:
+        order.setdefault(o, len(order))
+    return [order[o] for o in owner], link_max
+
+
+def cluster_turn(scores, vectors, window_threshold, cluster_threshold=CLUSTER_THRESHOLD, link=CLUSTER_LINK):
+    """Labels for a turn's scored windows from their speaker clusters, or None with fewer than
+    CLUSTER_MIN of them. A cluster of CLUSTER_MIN or more windows is a speaker: "user" when its mean
+    window score (its mean embedding against the voiceprint) is at least cluster_threshold, "other"
+    below. A smaller one is "small" and its windows keep the per-window rule. A window is "other"
+    when its cluster is, or when its own score is under window_threshold, so clusters only ever add
+    other voices. Returns {ids, labels, clusters: [[id, windows, mean score, kind]], link_max}."""
+    if len(scores) < CLUSTER_MIN:
+        return None
+    ids, link_max = cluster_windows(vectors, link)
+    clusters = []
+    for cluster in range(max(ids) + 1):
+        members = [score for score, owner in zip(scores, ids) if owner == cluster]
+        mean = float(np.mean(members))
+        kind = "small" if len(members) < CLUSTER_MIN else ("user" if mean >= cluster_threshold else "other")
+        clusters.append([cluster, len(members), round(mean, 4), kind])
+    labels = ["other" if clusters[owner][3] == "other" else _label(score, window_threshold)
+              for score, owner in zip(scores, ids)]
+    return {"ids": ids, "labels": labels, "clusters": clusters,
+            "link_max": None if link_max is None else round(link_max, 4)}
+
+
+def describe_clusters(clusters) -> str:
+    """"A 6x0.53 user, B 9x0.31 other" for the ear log, or "" without clusters."""
+    if not clusters:
+        return ""
+    return ", ".join("%s %dx%.2f %s" % (chr(65 + cid) if cid < 26 else str(cid), size, mean, kind)
+                     for cid, size, mean, kind in clusters["clusters"])
+
+
 class TurnWindows:
     """Speaker windows of one Mac-mic segment. The ear's loop feeds every frame with its VAD
     probability, and each WINDOW_HOP_S a window of twice that goes to SpeakerLog's window thread
@@ -758,6 +866,11 @@ class TurnWindows:
         self.frame = frame
         self.config = config or speaker.gate_config()
         self.drop_min_s = self.config["drop_min_s"]
+        self.cluster = bool(self.config.get("cluster"))
+        self.cluster_threshold = self.config.get("cluster_threshold", CLUSTER_THRESHOLD)
+        self.cluster_link = self.config.get("cluster_link", CLUSTER_LINK)
+        self.vectors = {}               # absolute start -> embedding, while clustering
+        self.live = {}                  # absolute start -> "user" or "other" from the latest clusters
         self.hop = max(1, int(round(WINDOW_HOP_S * SAMPLE_RATE / frame)))
         self.size = 2 * self.hop
         self.frames, self.probs = [], []
@@ -794,25 +907,46 @@ class TurnWindows:
             self.pending += 1
         self.speaker.windows.put((self, start, np.concatenate(self.frames[lo: lo + self.size])))
 
-    def _result(self, start, score, embed_ms) -> None:
+    def _result(self, start, score, embed_ms, vector=None) -> None:
+        """A window's score, on the speaker thread. With clusters on, the windows so far are
+        reclustered here too, so the loop only ever reads labels."""
+        items = None
         with self.lock:
-            self.pending -= 1
-            if start >= self.offset:
+            if self._kept(start):
                 self.scores[start] = score
+                if self.cluster and vector is not None and isinstance(score, float):
+                    self.vectors[start] = vector
+                    items = sorted((s, self.scores[s], v) for s, v in self.vectors.items())
             if embed_ms is not None:
                 self.embed_ms.append(embed_ms)
+        if items is not None:
+            live = {}
+            try:
+                found = cluster_turn([item[1] for item in items], [item[2] for item in items],
+                                     self.threshold, self.cluster_threshold, self.cluster_link)
+                if found is not None:
+                    live = {item[0]: label for item, label in zip(items, found["labels"])}
+            except Exception as e:  # noqa: BLE001  (the per-window labels stand)
+                self.speaker.log("speaker windows: clustering failed:", e)
+            with self.lock:
+                self.live = {s: label for s, label in live.items() if self._kept(s)}
+        with self.lock:
+            self.pending -= 1
             self.lock.notify_all()
 
     def wait(self, timeout: float) -> bool:
         with self.lock:
             return self.lock.wait_for(lambda: self.pending <= 0, timeout)
 
-    def _label(self, score):
+    def _label(self, score, start=None):
+        """A window's live label: its latest cluster label when it has one, else the threshold's."""
+        if isinstance(score, float) and start in self.live:
+            return self.live[start]
         return _label(score, self.threshold)
 
     def has_user(self) -> bool:
         with self.lock:
-            return any(self._label(score) in ("user", UNKNOWN) for score in self.scores.values())
+            return any(self._label(score, start) in ("user", UNKNOWN) for start, score in self.scores.items())
 
     def other_run_s(self) -> float:
         """How long the segment has heard only other voices: from the start of the earliest window
@@ -822,7 +956,7 @@ class TurnWindows:
             starts = sorted(self.scores, reverse=True)
             run_start, other = None, False
             for start in starts:
-                label = self._label(self.scores[start])
+                label = self._label(self.scores[start], start)
                 if label in ("user", UNKNOWN):
                     break
                 run_start = start
@@ -831,32 +965,54 @@ class TurnWindows:
                 return 0.0
             return (self.end - run_start) * self.frame / SAMPLE_RATE
 
-    def listed(self, n_frames: int, tail_audio=None):
+    def listed(self, n_frames: int, tail_audio=None, vectors=None, live=False):
         """[(start, size, score)] relative to the current front, for the windows that end within
         the first n_frames. With tail_audio (the turn's audio), the part after the last full window
-        is scored too, here on the caller's thread."""
+        is scored too, here on the caller's thread. A `vectors` dict is filled with each scored
+        window's embedding by relative start. With live, each window carries its live label."""
         with self.lock:
-            listed = [(start - self.offset, self.size, score) for start, score in sorted(self.scores.items())
+            listed = [(start - self.offset, self.size, score) + ((self._label(score, start),) if live else ())
+                      for start, score in sorted(self.scores.items())
                       if start + self.size - self.offset <= n_frames]
-        covered = max((start + size for start, size, _ in listed), default=0)
+            if vectors is not None:
+                vectors.update((start - self.offset, vector) for start, vector in self.vectors.items()
+                               if start + self.size - self.offset <= n_frames)
+        covered = max((w[0] + w[1] for w in listed), default=0)
         if tail_audio is not None and n_frames - covered > 0 and n_frames >= self.size:
             lo = n_frames - self.size
             voiced = sum(1 for q in self.probs[lo:n_frames] if q >= VOICED_P) * self.frame / SAMPLE_RATE
             if voiced < WINDOW_MIN_VOICE_S:
                 score = QUIET
             else:
-                score, embed_ms = self.speaker.window_score(tail_audio[lo * self.frame: n_frames * self.frame])
+                score, embed_ms, vector = self.speaker.window_embed(tail_audio[lo * self.frame: n_frames * self.frame])
                 if embed_ms is not None:
                     self.embed_ms.append(embed_ms)
-            listed.append((lo, self.size, score))
+                if vectors is not None and vector is not None and isinstance(score, float):
+                    vectors[lo] = vector
+            listed.append((lo, self.size, score) + ((_label(score, self.threshold),) if live else ()))
         return listed
+
+    def clustered(self, listed, vectors):
+        """The final labels of a turn's windows: listed with a fourth field, the label, on each
+        scored window, plus cluster_turn's result with `ids` lined up with listed. (listed, None)
+        unchanged with fewer than CLUSTER_MIN scored windows."""
+        scored = [index for index, w in enumerate(listed) if isinstance(w[2], float) and w[0] in vectors]
+        found = cluster_turn([listed[index][2] for index in scored], [vectors[listed[index][0]] for index in scored],
+                             self.threshold, self.cluster_threshold, self.cluster_link)
+        if found is None:
+            return listed, None
+        ids, labels = [None] * len(listed), [None] * len(listed)
+        for position, index in enumerate(scored):
+            ids[index], labels[index] = found["ids"][position], found["labels"][position]
+        found["ids"] = ids
+        return [w[:3] + (labels[index],) if labels[index] else w[:3] for index, w in enumerate(listed)], found
 
     def kept_audio(self, audio: np.ndarray) -> np.ndarray:
         """The audio without the non-user runs found so far, the one at the end however short (no
         waiting, no tail): while other voices go on, Smart Turn judges the user's own words."""
         n = len(audio) // self.frame
-        plan = plan_turn(n, self.hop, self.listed(n), self.probs[:n], self.threshold, self.drop_min_s, self.frame,
-                         cut_end=True)
+        plan = plan_turn(n, self.hop, self.listed(n, live=self.cluster), self.probs[:n], self.threshold,
+                         self.drop_min_s, self.frame, cut_end=True)
         if plan is None or plan["outcome"] != "split":
             return audio
         return np.concatenate([audio[lo * self.frame: hi * self.frame] for lo, hi in plan["keep"]])
@@ -872,20 +1028,29 @@ class TurnWindows:
         with self.lock:
             if self.pending > 0:
                 return 0
-            labels = [self._label(score) for score in self.scores.values()]
+            labels = [self._label(score, start) for start, score in self.scores.items()]
         if "user" in labels or UNKNOWN in labels or labels.count("other") < need:
             return 0
         return chunk
 
+    def _kept(self, start) -> bool:
+        """Whether a window starting at `start` still counts once the front is trimmed. With
+        clusters on, a window that reaches into the frames left keeps covering them, so the first
+        slot after a trim isn't left without a window (which plan_turn counts as the user's). With
+        them off, as in a0fdc8b, only windows that start in the frames left."""
+        return start + (self.size if self.cluster else 1) > self.offset
+
     def drop_before(self, n: int) -> None:
-        """Forget the first n frames (and every window that starts in them)."""
+        """Forget the first n frames (and every window that no longer counts, see _kept)."""
         n = max(0, min(n, len(self.frames)))
         with self.lock:
             del self.frames[:n]
             del self.probs[:n]
             self.offset += n
-            for start in [start for start in self.scores if start < self.offset]:
+            for start in [start for start in self.scores if not self._kept(start)]:
                 del self.scores[start]
+                self.vectors.pop(start, None)
+                self.live.pop(start, None)
             self.next_start = max(self.next_start, self.offset)
 
     def voiced_s(self, threshold: float) -> float:

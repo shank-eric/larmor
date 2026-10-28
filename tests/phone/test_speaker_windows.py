@@ -39,8 +39,10 @@ def unit(index):
     return vector
 
 
-def scoring(score):
-    return score * unit(0) + np.sqrt(1 - score * score) * unit(1)
+def scoring(score, voice=1):
+    """A unit vector scoring `score` against the voiceprint (unit 0). Each voice has its own
+    direction off the voiceprint, so two voices are as unlike as real speakers are."""
+    return score * unit(0) + np.sqrt(1 - score * score) * unit(voice)
 
 
 def tone(seconds, amplitude, pitch=200.0):
@@ -49,7 +51,8 @@ def tone(seconds, amplitude, pitch=200.0):
 
 
 class LoudEmbedder:
-    """Scores the user's loudness as 0.8 and anything quieter as 0.05. Records its threads."""
+    """Scores the user's loudness as 0.8 and anything quieter as 0.05, a different voice. Records
+    its threads."""
 
     def __init__(self, delay_s=0.0):
         self.delay_s = delay_s
@@ -62,7 +65,7 @@ class LoudEmbedder:
         if self.delay_s:
             time.sleep(self.delay_s)
         rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
-        return scoring(0.8 if rms > 0.14 else 0.05)
+        return scoring(0.8) if rms > 0.14 else scoring(0.05, voice=2)
 
 
 def seconds_of(audio, amplitude):
@@ -247,7 +250,9 @@ class TurnWindowsTests(SpeakerSide):
         before = len(windows.frames)
         windows.drop_before(n)
         self.assertEqual((len(windows.frames), windows.offset), (before - n, n))
-        self.assertTrue(all(start >= n for start in windows.scores))
+        # windows that still reach into the frames left stay (with clusters off: only those starting there)
+        self.assertTrue(all(start + windows.size > n for start in windows.scores))
+        self.assertTrue(any(start < n for start in windows.scores))
         self.assertEqual(windows.ignorable(windows.size), 0)     # too little left
         speaker = self.speaker(LoudEmbedder())
         windows = self.fed(speaker, np.concatenate([tone(2.0, USER), tone(10.0, TV)]))

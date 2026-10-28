@@ -191,6 +191,89 @@ class ShadowTests(unittest.TestCase):
         self.write_voiceprint(voice_like(3.0), 0.4, model="another_model")
         self.assertNotIn("score", self.speaker.line(voice_like(2.0), 1.0))
 
+    def test_gate_settings_read_the_file_and_the_environment_wins(self):
+        saved = {k: os.environ.pop(k, None) for k in ("LARMOR_SPEAKER_GATE", "LARMOR_SPEAKER_THRESHOLD")}
+        try:
+            self.assertEqual(self.speaker.gate_settings(), ("off", None))
+            (self.base / speaker_log.GATE_FILE).write_text('{"mode": "on", "threshold": 0.33}')
+            self.assertEqual(self.speaker.gate_settings(), ("on", 0.33))
+            os.environ["LARMOR_SPEAKER_GATE"] = "away"
+            os.environ["LARMOR_SPEAKER_THRESHOLD"] = "0.4"
+            self.assertEqual(self.speaker.gate_settings(), ("away", 0.4))
+            os.environ["LARMOR_SPEAKER_GATE"] = "bogus"
+            self.assertEqual(self.speaker.gate_settings()[0], "off")
+            (self.base / speaker_log.GATE_FILE).write_text("not json")
+            os.environ.pop("LARMOR_SPEAKER_GATE")
+            os.environ.pop("LARMOR_SPEAKER_THRESHOLD")
+            self.assertEqual(self.speaker.gate_settings(), ("off", None))
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_gate_applies_in_on_mode_and_in_away_mode_only_while_away(self):
+        path = self.base / speaker_log.GATE_FILE
+        saved = os.environ.pop("LARMOR_SPEAKER_GATE", None)
+        try:
+            self.assertFalse(self.speaker.gate_applies(True))
+            path.write_text('{"mode": "away"}')
+            self.assertTrue(self.speaker.gate_applies(True))
+            self.assertFalse(self.speaker.gate_applies(False))
+            path.write_text('{"mode": "on"}')
+            self.assertTrue(self.speaker.gate_applies(False))
+        finally:
+            if saved is not None:
+                os.environ["LARMOR_SPEAKER_GATE"] = saved
+
+    def gate_lines(self):
+        path = self.base / speaker_log.LOG_NAME
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_gate_drops_a_long_turn_under_the_threshold_and_logs_it_with_its_text(self):
+        self.write_voiceprint(voice_like(3.0), 1.5)               # nothing can reach it
+        self.assertFalse(self.speaker.gate(voice_like(2.0), 5.0, "league commentary"))
+        [line] = self.gate_lines()
+        self.assertEqual((line["gate"], line["gate_mode"], line["text"]), ("drop", "off", "league commentary"))
+        self.assertFalse(line["would_pass"])
+
+    def test_gate_passes_a_matching_turn_a_short_turn_and_a_turn_with_no_voiceprint(self):
+        self.assertTrue(self.speaker.gate(voice_like(2.0), 1.0, "no voiceprint yet"))
+        self.write_voiceprint(voice_like(3.0), 0.5)
+        self.assertTrue(self.speaker.gate(voice_like(3.0), 2.0, "me"))
+        self.write_voiceprint(voice_like(3.0), 1.5)
+        self.assertTrue(self.speaker.gate(voice_like(1.0), 3.0, "yeah"))
+        self.assertEqual([line["gate"] for line in self.gate_lines()], ["pass", "pass", "short"])
+        self.assertNotIn("text", self.gate_lines()[1])
+
+    def test_the_threshold_override_replaces_the_voiceprints(self):
+        self.write_voiceprint(voice_like(3.0), 1.5)
+        saved = os.environ.get("LARMOR_SPEAKER_THRESHOLD")
+        os.environ["LARMOR_SPEAKER_THRESHOLD"] = "0.2"
+        try:
+            self.assertTrue(self.speaker.gate(voice_like(3.0), 1.0, "me"))
+            self.assertEqual(self.gate_lines()[0]["threshold"], 0.2)
+        finally:
+            if saved is None:
+                os.environ.pop("LARMOR_SPEAKER_THRESHOLD")
+            else:
+                os.environ["LARMOR_SPEAKER_THRESHOLD"] = saved
+
+    def test_gate_fails_open_on_an_error_or_a_slow_embedding(self):
+        self.write_voiceprint(voice_like(3.0), 1.5)
+        messages = []
+        speaker = speaker_log.SpeakerLog(self.base, embedder=FailingEmbedder(), log=lambda *p: messages.append(p))
+        self.assertTrue(speaker.gate(voice_like(2.0), 1.0, "x"))
+        self.assertIn("fail open", messages[-1][0])
+        saved = speaker_log.GATE_TIMEOUT_S
+        speaker_log.GATE_TIMEOUT_S = 0.05
+        try:
+            speaker.embedder = lambda samples: time.sleep(0.5)
+            self.assertTrue(speaker.gate(voice_like(2.0), 2.0, "x"))
+            self.assertIn("took too long", messages[-1][0])
+        finally:
+            speaker_log.GATE_TIMEOUT_S = saved
+        self.assertEqual(self.gate_lines(), [])
+
     def test_the_readiness_summary_is_attempted_once_a_day(self):
         speaker = speaker_log.SpeakerLog(self.base, embedder=self.embedder, log=lambda *parts: None)
         calls = []

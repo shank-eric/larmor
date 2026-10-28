@@ -238,6 +238,55 @@ class MainRunTests(unittest.TestCase):
             time.sleep(0.05)
         return pc.read_jsonl(path)
 
+    def gate_run(self, mode, threshold, away=False):
+        """main() with two seconds of loud "speech" (long enough to be gated) and the gate switched
+        through speaker-gate.json, against a voiceprint no turn can reach when threshold > 1."""
+        import speaker_log
+        (self.base / speaker_log.VOICEPRINT_NAME).write_text(json.dumps(
+            {"model": speaker_log.MODEL_NAME, "threshold": threshold, "vector": [1.0] * 256}))
+        (self.base / speaker_log.GATE_FILE).write_text(json.dumps({"mode": mode}))
+        if away:
+            pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone", keep_mac_mic=True))
+
+        class LongAudio(FakeMicAudio):
+            def frames(inner):
+                chunk = ear.FRAME * CHUNK_FRAMES
+                quiet = np.zeros(chunk, dtype=np.float32)
+                loud = (0.3 * np.sin(np.arange(chunk) * 2 * np.pi * 220 / ear.SR)).astype(np.float32)
+                for seconds, samples in ((1.0, quiet), (2.0, loud), (3.0, quiet)):
+                    for _ in range(int(seconds / (chunk / ear.SR))):
+                        time.sleep(0.002)
+                        yield samples
+
+        self.audio = LongAudio()
+        thread, errors = self.start_main()
+        if away:
+            time.sleep(0.5)
+            pc.away_path(self.base).unlink()
+        self.finish(thread, errors)
+        return self.turns(), self.speaker_lines()
+
+    def test_gate_on_drops_a_turn_that_does_not_match_and_logs_the_decision(self):
+        turns, lines = self.gate_run("on", 2.0)
+        self.assertEqual(turns, [])
+        self.assertEqual([(line["gate"], line["gate_mode"], line["text"]) for line in lines],
+                         [("drop", "on", TRANSCRIPT)])
+
+    def test_gate_on_lets_a_matching_turn_through_with_one_speaker_line(self):
+        turns, lines = self.gate_run("on", -2.0)
+        self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
+        self.assertEqual([line["gate"] for line in lines], ["pass"])
+
+    def test_gate_off_and_away_mode_while_not_away_only_log(self):
+        for mode in ("off", "away"):
+            with self.subTest(mode=mode):
+                (self.base / "turns.jsonl").unlink(missing_ok=True)
+                (self.base / "speaker.jsonl").unlink(missing_ok=True)
+                turns, lines = self.gate_run(mode, 2.0)
+                self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
+                self.assertEqual(len(lines), 1)
+                self.assertNotIn("gate", lines[0])
+
     def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
         pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))
         thread, errors = self.start_main()

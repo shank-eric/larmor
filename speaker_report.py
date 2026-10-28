@@ -65,7 +65,7 @@ def load_turns(home: Path, since: float):
     for record in phone_contracts.read_jsonl(home / speaker_log.LOG_NAME):
         if record.get("model") != speaker_log.MODEL_NAME or record.get("wall_clock", 0) < since:
             continue
-        record["text"] = texts.get(round(record["wall_clock"], 3))
+        record["text"] = texts.get(round(record["wall_clock"], 3)) or record.get("text")
         turns.append(record)
     return turns
 

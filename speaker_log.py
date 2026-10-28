@@ -12,7 +12,12 @@ also gets its cosine `score` against it, the voiceprint's `threshold` and `would
 under SHADOW_MIN_SPEECH_S always pass). It's only logged. Once a day, on the first logged turn
 of the day, speaker_report.write_readiness rewrites ~/.larmor/speaker-readiness.md.
 
-Nothing is dropped or changed: turns reach the agent exactly as before. No audio is kept,
+Gate (off unless asked): LARMOR_SPEAKER_GATE=on|away, or {"mode": "on"} in ~/.larmor/speaker-gate.json
+(optional "threshold", also LARMOR_SPEAKER_THRESHOLD), makes the ear call SpeakerLog.gate for each Mac-mic
+turn before emitting it: the turn is embedded at once, and one of 1.5 s or more scoring under the
+threshold is dropped. Every decision is logged to speaker.jsonl (`gate`: pass, short or drop; a drop also
+keeps its text) and to the ear log. Any failure lets the turn through. "away" gates only while Away mode is on.
+Without it, nothing is dropped or changed: turns reach the agent exactly as before. No audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
 it stays off when the model file is missing.
@@ -43,6 +48,9 @@ QUEUE_SIZE = 8                    # turns waiting to be embedded; more than that
 VOICEPRINT_NAME = "voiceprint-trial.json"
 READINESS_NAME = "speaker-readiness.md"
 SHADOW_MIN_SPEECH_S = 1.5         # shorter turns would always pass (the plan never drops them)
+GATE_FILE = "speaker-gate.json"
+GATE_MODES = ("off", "away", "on")
+GATE_TIMEOUT_S = 2.0              # a turn whose embedding takes longer than this passes
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
 FRAME_SHIFT = 160                 # 10 ms
@@ -164,6 +172,76 @@ class SpeakerLog:
         line.update(self.shadow(vector, speech_s))
         return line
 
+    def gate_settings(self):
+        """(mode, threshold override or None). The environment wins over speaker-gate.json, which
+        is reread on every call, so the gate can be switched without restarting the ear."""
+        mode = os.getenv("LARMOR_SPEAKER_GATE")
+        threshold = os.getenv("LARMOR_SPEAKER_THRESHOLD")
+        if mode is None or threshold is None:
+            try:
+                body = json.loads((self.home / GATE_FILE).read_text())
+                if mode is None:
+                    mode = body.get("mode")
+                if threshold is None:
+                    threshold = body.get("threshold")
+            except (OSError, ValueError, AttributeError):
+                pass
+        mode = (mode or "off").strip().lower()
+        try:
+            threshold = None if threshold in (None, "") else float(threshold)
+        except (TypeError, ValueError):
+            threshold = None
+        return (mode if mode in GATE_MODES else "off"), threshold
+
+    def gate_applies(self, away_on: bool) -> bool:
+        mode, _ = self.gate_settings()
+        return mode == "on" or (mode == "away" and bool(away_on))
+
+    def gate(self, audio: np.ndarray, wall_clock: float, text: str = "") -> bool:
+        """Embed this Mac-mic turn now and log the decision. False means drop it: it had 1.5 s
+        or more of speech and scored under the threshold. Anything that goes wrong is True."""
+        mode, _ = self.gate_settings()
+        result = {}
+
+        def work():
+            try:
+                result["line"] = self.line(audio, wall_clock)
+            except Exception as e:  # noqa: BLE001
+                result["error"] = e
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(GATE_TIMEOUT_S)
+        if worker.is_alive() or "error" in result:
+            self.log("speaker gate: pass (fail open: %s)" % (result.get("error") or "embedding took too long"))
+            return True
+        line = result.get("line")
+        if line is None:
+            self.log("speaker gate: pass (under %.1f s of speech)" % MIN_SECONDS)
+            return True
+        if "score" not in line:
+            line["gate"] = "pass"
+            self.log("speaker gate: pass (no voiceprint)")
+            self._finish(line, mode)
+            return True
+        drop = not line["would_pass"]
+        line["gate"] = "drop" if drop else ("short" if line["speech_s"] < SHADOW_MIN_SPEECH_S else "pass")
+        if drop:
+            line["text"] = text
+        self.log("speaker gate: %s %.1f s score %.2f threshold %.2f%s"
+                 % (line["gate"].upper() if drop else line["gate"], line["speech_s"], line["score"],
+                    line["threshold"], " " + repr(text[:80]) if drop else ""))
+        self._finish(line, mode)
+        return not drop
+
+    def _finish(self, line: dict, mode: str) -> None:
+        line["gate_mode"] = mode
+        try:
+            self._append(line)
+        except Exception as e:  # noqa: BLE001  (the decision stands even when the log fails)
+            self.log("speaker gate: log write failed:", e)
+        threading.Thread(target=self._daily_readiness, daemon=True).start()
+
     def _load_voiceprint(self):
         """The trial voiceprint as (vector, threshold), reread when the file changes."""
         path = self.home / VOICEPRINT_NAME
@@ -190,6 +268,9 @@ class SpeakerLog:
         if voiceprint is None:
             return {}
         centroid, threshold = voiceprint
+        override = self.gate_settings()[1]
+        if override is not None:
+            threshold = override
         score = float(np.dot(vector, centroid))
         return {"score": round(score, 4), "threshold": threshold,
                 "would_pass": bool(speech_s < SHADOW_MIN_SPEECH_S or score >= threshold)}

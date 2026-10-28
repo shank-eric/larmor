@@ -24,8 +24,9 @@ and releases the Mac audio the way pause does, without pausing. Each message's 2
 audio is cached in ~/.larmor/spoken/ and its status appended to spoken.jsonl. See Router.
 
 Speaker log (speaker_log.py): each Mac-mic turn is also embedded in the background and
-logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only: no turn is
-dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off.
+logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only unless the gate is on: no turn is
+dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off. LARMOR_SPEAKER_GATE=on|away (or
+~/.larmor/speaker-gate.json) makes the speaker gate drop Mac-mic turns that aren't the user's voice.
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
@@ -1118,16 +1119,31 @@ def main():
     last_check = time.time()
     t_speech = 0.0                     # wall time the current speech began
 
-    def emit_turn(text, audio_, wall_end, interrupted):
+    def gate_active():
+        return speaker is not None and speaker.gate_applies(router.away()["on"])
+
+    def gate_passes(text, audio_, wall_end):
+        """The speaker gate (LARMOR_SPEAKER_GATE): False when this turn is not the user's voice."""
+        if not text or not gate_active():
+            return True
+        if speaker.gate(audio_, wall_end, text):
+            return True
+        log(f"Mac-mic turn dropped, not the user's voice: {text[:60]!r}")
+        return False
+
+    def emit_turn(text, audio_, wall_end, interrupted, checked=False):
         if text and not paused():
             if not router.mic_turn_ok(t_speech):     # the user talking into the phone, or its speaker
                 log(f"Mac-mic turn dropped, the phone was active: {text[:60]!r}")
+                return
+            gated = gate_active()
+            if gated and not checked and not gate_passes(text, audio_, wall_end):
                 return
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
                   "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2)})
             log(f"turn ({len(audio_)/SR:.1f}s{', barge-in' if interrupted else ''}): {text}")
-            if speaker is not None:                  # log only: for building a voiceprint later
+            if speaker is not None and not gated:    # log only: for building a voiceprint later
                 speaker.submit(audio_, wall_end)
 
     cand = None   # {"res": {...}, "n": frames at decision, "barged": bool} while its STT runs
@@ -1216,8 +1232,13 @@ def main():
                             in_speech, speech = False, []
                             vad.reset()
                             continue
+                        if not gate_passes(text, np.concatenate(speech), time.time()):
+                            let_go(f"{text!r} is not the user's voice")   # pick the sentence back up
+                            in_speech, speech = False, []
+                            vad.reset()
+                            continue
                         commit(f"{text!r}")
-                        emit_turn(text, np.concatenate(speech), time.time(), True)
+                        emit_turn(text, np.concatenate(speech), time.time(), True, checked=True)
                         in_speech, speech = False, []
                         vad.reset()
                         continue

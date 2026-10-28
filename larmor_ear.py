@@ -28,6 +28,9 @@ logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only unl
 dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off. LARMOR_SPEAKER_GATE=on|away (or
 ~/.larmor/speaker-gate.json) makes the speaker gate drop Mac-mic turns that aren't the user's voice,
 and makes barge-in check the voice against the voiceprint before pausing a reply (see Barge).
+With the gate on, a segment is also scored in windows (speaker_log.TurnWindows): a long turn that mixes
+the user with a TV is split and only the user's stretches are transcribed, and a run of other voices
+counts as a pause for turn end, so a TV that never goes quiet can't hold a turn open.
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
@@ -169,6 +172,31 @@ def transcribe(audio: np.ndarray) -> str:
     except Exception as e:
         log("parakeet failed:", e)
         return ""
+
+
+# The engine transcribes one request at a time. Turns (and barge-in probes and phone presses) go
+# through stt(); the speaker log's cut text goes through stt_background(), which waits until no
+# turn is being transcribed, so it can delay a turn by at most the one piece already in flight.
+STT_IDLE = threading.Condition()
+_stt_turns = 0
+
+
+def stt(audio: np.ndarray) -> str:
+    global _stt_turns
+    with STT_IDLE:
+        _stt_turns += 1
+    try:
+        return transcribe(audio)
+    finally:
+        with STT_IDLE:
+            _stt_turns -= 1
+            STT_IDLE.notify_all()
+
+
+def stt_background(audio: np.ndarray) -> str:
+    with STT_IDLE:
+        STT_IDLE.wait_for(lambda: _stt_turns == 0)
+    return transcribe(audio)
 
 
 def emit(ev: dict):
@@ -912,6 +940,11 @@ class Barge:
         self.check = None
         self.gated = None               # is the speaker gate on? read once per segment
 
+    def shift(self, n):
+        """The segment's first n frames were dropped (speaker windows trimmed them)."""
+        if self.win_from is not None:
+            self.win_from = max(0, self.win_from - n)
+
     def count(self, frame_index, voiced, sounding, speaking, held):
         if not speaking and not held:   # the agent is quiet: nothing carries into the next reply
             if self.voice_s or self.check is not None or self.win_from is not None:
@@ -1055,7 +1088,7 @@ class Control(BaseHTTPRequestHandler):
         interrupted = bool(self.mouth.speaking or interrupt)
         if interrupted:
             self.mouth.stop()
-        text = transcribe(audio_)
+        text = stt(audio_)
         if paused():
             reply(dropped="paused")
             return
@@ -1183,6 +1216,8 @@ def main():
 
     vad, turn = Vad(VAD_MODEL), SmartTurn()
     speaker = speaker_log.start(BASE, log=log)
+    if speaker is not None:
+        speaker.transcribe = stt_background     # cut text, after the turn and never during one
     pre, pre_n = [], int(PRE_ROLL_S * SR / FRAME)
     speech, in_speech, silent_s, Larmor_s, next_check = [], False, 0.0, 0.0, CHECK_AFTER_S
     barged = False
@@ -1192,6 +1227,9 @@ def main():
     buf = np.zeros(0, dtype=np.float32)
     last_check = time.time()
     t_speech = 0.0                     # wall time the current speech began
+    windows = None                     # speaker windows of this segment while the gate is on
+    other_next = CHECK_AFTER_S         # the next Smart Turn check during a run of other voices
+    ignored_s = 0.0                    # other voices trimmed from this segment
 
     def gate_active():
         return speaker is not None and speaker.gate_applies(router.away()["on"])
@@ -1209,29 +1247,81 @@ def main():
         return False
 
     def emit_turn(text, audio_, wall_end, interrupted, checked=False):
+        """True when the turn went out."""
         if text and not paused():
             if not router.mic_turn_ok(t_speech):     # the user talking into the phone, or its speaker
                 log(f"Mac-mic turn dropped, the phone was active: {text[:60]!r}")
-                return
+                return False
             gated = gate_active()
             if gated and not checked and not gate_passes(text, audio_, wall_end):
-                return
+                return False
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
                   "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2)})
             log(f"turn ({len(audio_)/SR:.1f}s{', barge-in' if interrupted else ''}): {text}")
             if speaker is not None and not gated:    # log only: for building a voiceprint later
                 speaker.submit(audio_, wall_end)
+            return True
+        return False
 
-    cand = None   # {"res": {...}, "n": frames at decision, "barged": bool} while its STT runs
+    cand = None   # {"res": {...}, "th", "audio", "n": frames, "on_other", "final"} while its STT runs
 
-    def start_candidate(audio_):
+    def start_candidate(audio_, windows_=None, on_other=False, final=False):
+        """Transcribe a candidate turn on its own thread. With speaker windows, that thread also
+        makes the speaker decision (SpeakerLog.decide), so nothing slow runs on the audio loop."""
         res = {"text": None}
+        probs = list(windows_.probs) if windows_ is not None else None
         def run():
-            res["text"] = transcribe(audio_)
+            if windows_ is None:
+                res["text"] = stt(audio_)
+                return
+            try:
+                res.update(speaker.decide(windows_, audio_, probs, stt, on_other=on_other))
+            except Exception as e:      # noqa: BLE001  (fail open: today's path)
+                log("speaker windows: failed, gating the turn whole:", e)
+                res.update(text=stt(audio_), emit=True, audio=audio_, wall=time.time(), job=None)
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        return {"res": res, "th": th, "audio": audio_}
+        return {"res": res, "th": th, "audio": audio_, "n": len(audio_) // FRAME,
+                "windowed": windows_ is not None, "on_other": on_other, "final": final}
+
+    def finish_candidate(c, interrupted):
+        """Emit a finished candidate. A windowed one was already decided on its thread."""
+        res = c["res"]
+        if not c["windowed"] or res.get("fallback") or res.get("job") is None:
+            emit_turn(res["text"] or "", res.get("audio", c["audio"]), time.time(), interrupted)
+            return
+        log(res["summary"])
+        emitted = False
+        if res.get("emit"):
+            emitted = emit_turn(res["text"], res["audio"], res["wall"], interrupted, checked=True)
+        else:
+            log("Mac-mic turn dropped, not the user's voice (speaker windows)")
+        speaker.after_turn(res["job"], emitted)
+
+    def new_segment_windows(first_frames):
+        """Speaker windows for a segment that starts now, fed its pre-roll, or None."""
+        if speaker is None or not gate_active():
+            return None
+        try:
+            tw = speaker.turn_windows(FRAME)
+        except Exception as e:          # noqa: BLE001
+            log("speaker windows off for this turn:", e)
+            return None
+        if tw is not None:
+            for f in first_frames:
+                tw.feed(f, 0.0)
+        return tw
+
+    def forget_front(n):
+        """Drop the segment's first n frames: speaker windows trimmed other voices, or a turn
+        ended on them and the rest carries on as a new turn."""
+        nonlocal speech, Larmor_s, t_speech
+        speech = speech[n:]
+        windows.drop_before(n)
+        barge.shift(n)
+        Larmor_s = windows.voiced_s(END_P)
+        t_speech = time.time() - len(speech) * fs
 
     def commit(why):
         nonlocal barged, held
@@ -1254,6 +1344,7 @@ def main():
                 in_speech, speech, pre, buf = False, [], [], np.zeros(0, dtype=np.float32)
                 held = barged = False
                 cand = probe = None
+                windows = None
                 barge.reset()
                 vad.reset()
             for chunk in audio.frames():
@@ -1280,13 +1371,25 @@ def main():
                             silent_s, Larmor_s, next_check, barged = 0.0, 0.0, CHECK_AFTER_S, False
                             probe = None
                             barge.reset()
+                            windows = new_segment_windows(speech)
+                            other_next, ignored_s = CHECK_AFTER_S, 0.0
                         continue
                     speech.append(fr)
+                    if windows is not None:
+                        windows.feed(fr, p)
                     if p >= END_P:
                         Larmor_s += fs
                         silent_s, next_check = 0.0, CHECK_AFTER_S
                     else:
                         silent_s += fs
+                    # A run of other voices (speaker windows) counts as a pause for turn end.
+                    # Only once the user has been heard in it: a segment of only other voices is
+                    # trimmed instead (below), never sent as a turn.
+                    other_s = (windows.other_run_s() if windows is not None and windows.config["end_on_other"]
+                               and windows.has_user() else 0.0)
+                    if other_s == 0.0:
+                        other_next = CHECK_AFTER_S
+                    pause_s = max(silent_s, other_s)
                     # barge-in, stage 1: their voice while a reply is audible -> pause (Barge).
                     # Not while the reply plays on the phone: VPIO can't cancel that echo.
                     barge.count(len(speech) - 1, p >= END_P, mouth.sounding, mouth.speaking, held)
@@ -1304,7 +1407,7 @@ def main():
                         probe = None
                     # or they stopped short: was that a word that matters?
                     if held and probe is None and silent_s >= PROBE_AFTER_S:
-                        probe = start_candidate(np.concatenate(speech))
+                        probe = start_candidate(np.concatenate(speech))   # no windows: a short blip
                     if probe is not None and silent_s == 0.0:
                         probe = None                  # talking again; COMMIT_S will decide
                     if probe is not None and not probe["th"].is_alive():
@@ -1312,60 +1415,91 @@ def main():
                         probe = None
                         if is_backchannel(text):
                             let_go(f"{text!r} is a backchannel")
-                            in_speech, speech = False, []
+                            in_speech, speech, windows = False, [], None
                             vad.reset()
                             continue
                         if not gate_passes(text, np.concatenate(speech), time.time()):
                             let_go(f"{text!r} is not the user's voice")   # pick the sentence back up
-                            in_speech, speech = False, []
+                            in_speech, speech, windows = False, [], None
                             vad.reset()
                             continue
                         commit(f"{text!r}")
                         emit_turn(text, np.concatenate(speech), time.time(), True, checked=True)
-                        in_speech, speech = False, []
+                        in_speech, speech, windows = False, [], None
                         vad.reset()
                         continue
                     if held:
                         continue                      # undecided: no turn logic until it is
-                    if cand is not None and silent_s == 0.0:
+                    if cand is not None and not cand["final"] and (
+                            other_s == 0.0 if cand["on_other"] else silent_s == 0.0):
                         log("kept talking -> candidate dropped")
                         cand = None
                     if cand is not None and not cand["th"].is_alive():
                         text = cand["res"]["text"] or ""
-                        if text and ends_mid_thought(text) and silent_s < MAX_PAUSE_S:
-                            log(f"pause {silent_s:.1f}s, text ends mid-thought ({text[-30:]!r}) -> waiting")
+                        if (text and not cand["final"] and ends_mid_thought(text) and pause_s < MAX_PAUSE_S
+                                and cand["res"].get("emit", True)):
+                            log(f"pause {pause_s:.1f}s, text ends mid-thought ({text[-30:]!r}) -> waiting")
                             cand = None
                         else:
-                            emit_turn(text, cand["audio"], time.time(), barged)
+                            finish_candidate(cand, barged)
+                            if cand["on_other"] and windows is not None and len(speech) > cand["n"]:
+                                # ended on other voices that are still going: what came after the
+                                # turn's audio starts the next one
+                                forget_front(cand["n"])
+                                silent_s, next_check, barged, other_next = 0.0, CHECK_AFTER_S, False, CHECK_AFTER_S
+                                cand = None
+                                continue
                             cand = None
-                            in_speech, speech = False, []
+                            in_speech, speech, windows = False, [], None
                             vad.reset()
                             continue
                     if cand is not None:
                         continue                      # its transcript is still coming back
+                    if windows is not None:           # only other voices so far: don't keep them
+                        n_drop = windows.ignorable(windows.size + 2 * windows.hop + pre_n)
+                        if n_drop:
+                            if windows.config["log_cut_text"]:
+                                speaker.ignored(np.concatenate(speech[:n_drop]), FRAME, windows.config)
+                            if ignored_s == 0.0:
+                                log("speaker windows: ignoring other voices")
+                            ignored_s += n_drop * fs
+                            forget_front(n_drop)
+                            if ignored_s % 30.0 < n_drop * fs:
+                                log(f"speaker windows: ignored {ignored_s:.0f} s of other voices so far")
                     dur = len(speech) * fs
                     hard = dur >= MAX_TURN_S or silent_s >= MAX_PAUSE_S
-                    done = hard
-                    if not done and silent_s >= next_check and Larmor_s >= MIN_SPEECH_S:
-                        pc = turn.p_complete(np.concatenate(speech))
-                        need = done_threshold(silent_s)
+                    other_hard = not hard and other_s >= MAX_PAUSE_S
+                    done = hard or other_hard
+                    checking = silent_s >= next_check or (other_s > silent_s and other_s >= other_next)
+                    if not done and checking and Larmor_s >= MIN_SPEECH_S:
+                        heard = np.concatenate(speech)
+                        if windows is not None and other_s > 0.0:
+                            heard = windows.kept_audio(heard)     # judge the user's words, not the TV
+                        pc = turn.p_complete(heard)
+                        need = done_threshold(pause_s)
                         done = pc >= need
-                        next_check = silent_s + RECHECK_EVERY_S
-                        log(f"pause {silent_s:.1f}s, P(done)={pc:.2f} (need {need:.2f}) -> "
-                            f"{'checking text' if done else 'waiting'}")
+                        if silent_s >= next_check:
+                            next_check = silent_s + RECHECK_EVERY_S
+                        if other_s >= other_next:
+                            other_next = other_s + RECHECK_EVERY_S
+                        log(f"pause {pause_s:.1f}s{' (other voices)' if other_s > silent_s else ''}, "
+                            f"P(done)={pc:.2f} (need {need:.2f}) -> {'checking text' if done else 'waiting'}")
                     if done:
                         if Larmor_s < MIN_SPEECH_S:
                             if held:
                                 let_go("too short to be speech")
-                            in_speech, speech = False, []
+                            in_speech, speech, windows = False, [], None
                             vad.reset()
                             continue
-                        cand = start_candidate(np.concatenate(speech))
+                        if other_hard:
+                            log(f"speaker windows: ending the turn on {other_s:.1f} s of other voices")
+                        cand = start_candidate(np.concatenate(speech), windows,
+                                               on_other=other_s > silent_s, final=other_hard)
                         if hard:                      # no second-guessing at the hard caps
                             cand["th"].join()
-                            emit_turn(cand["res"]["text"] or "", cand["audio"], time.time(), barged)
+                            finish_candidate(cand, barged)
                             cand = None
-                            in_speech, speech = False, []
+                            in_speech, speech, windows = False, [], None
                             vad.reset()
             else:
                 log("larmor_audio exited, stopping")   # not a pause: same as before, the ear ends

@@ -76,7 +76,7 @@ GATE_MODES = ("off", "away", "on")
 GATE_TIMEOUT_S = 2.0              # a turn whose embedding takes longer than this passes
 BARGE_THRESHOLD = 0.20            # barge-in voice scoring under this doesn't pause the reply
 BARGE_SCORE_S = 0.5               # seconds of barge-in voice the check scores
-BARGE_MIN_AUDIO_S = 0.3           # less audio than this after trimming: fail open
+BARGE_MIN_AUDIO_S = 0.3           # less audio than this after trimming: keep talking, score the next window
 BARGE_TIMEOUT_S = 0.5             # no answer by then: fail open
 WINDOW_HOP_S = 0.75               # windows of twice this, one starting every hop
 WINDOW_MIN_VOICE_S = 0.5          # a window with less voice than this is quiet, not scored
@@ -619,8 +619,9 @@ class SpeakerLog:
 
 class BargeCheck:
     """One barge-in speaker check. poll() is None while the embedding runs, then "pass",
-    "ignore" (under barge_threshold) or "fail_open" (an error, no voiceprint, too little audio,
-    or no answer within BARGE_TIMEOUT_S). The decision is logged once, whichever comes first."""
+    "ignore" (under barge_threshold, or too little audio after trimming to judge: a TV that never
+    pauses leaves such windows, and failing open on them cut replies off) or "fail_open" (an error,
+    no voiceprint, or no answer within BARGE_TIMEOUT_S). The decision is logged once, whichever comes first."""
 
     def __init__(self, speaker: SpeakerLog, audio: np.ndarray, voice_s: float, wall_clock: float):
         self.speaker = speaker
@@ -646,7 +647,7 @@ class BargeCheck:
             fields = {"speech_s": round(len(speech) / SAMPLE_RATE, 2), "gate_mode": config["mode"],
                       "barge_threshold": config["barge_threshold"]}
             if len(speech) < BARGE_MIN_AUDIO_S * SAMPLE_RATE:
-                verdict, why = "fail_open", "too little audio"
+                verdict, why = "ignore", "too little audio"
             else:
                 voiceprint = self.speaker._load_voiceprint()
                 embedded = time.perf_counter()

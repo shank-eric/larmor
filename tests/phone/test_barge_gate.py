@@ -273,16 +273,20 @@ class BargeCheckTests(SpeakerSide):
         self.assertEqual(self.verdict(speaker.barge_check(voice(0.6), 0.5, 1.0)), "ignore")
         self.assertEqual(self.lines()[0]["barge_threshold"], 0.3)
 
-    def test_fails_open_on_an_error_no_voiceprint_or_too_little_audio(self):
+    def test_fails_open_on_an_error_or_no_voiceprint(self):
         cases = [(self.speaker(FakeEmbedder(None, fail=True)), voice(0.6), "model blew up"),
-                 (self.speaker(FakeEmbedder(scoring(0.0)), voiceprint=False), voice(0.6), "no voiceprint"),
-                 (self.speaker(FakeEmbedder(scoring(0.0))), voice(0.1), "too little audio")]
+                 (self.speaker(FakeEmbedder(scoring(0.0)), voiceprint=False), voice(0.6), "no voiceprint")]
         for index, (speaker, audio, why) in enumerate(cases):
             with self.subTest(why=why):
                 if why == "no voiceprint":
                     (self.base / speaker_log.VOICEPRINT_NAME).unlink()
                 self.assertEqual(self.verdict(speaker.barge_check(audio, 0.5, float(index))), "fail_open")
                 self.assertEqual(self.lines()[-1]["why"], why)
+
+    def test_too_little_audio_keeps_talking(self):
+        speaker = self.speaker(FakeEmbedder(scoring(0.9)))
+        self.assertEqual(self.verdict(speaker.barge_check(voice(0.1), 0.5, 1.0)), "ignore")
+        self.assertEqual(self.lines()[-1]["why"], "too little audio")
 
     def test_a_slow_check_fails_open_at_the_deadline_and_its_late_answer_is_dropped(self):
         saved = speaker_log.BARGE_TIMEOUT_S

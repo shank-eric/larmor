@@ -39,6 +39,12 @@ embeddings (cluster_windows, average linkage on cosine, `cluster_link` default 0
 least CLUSTER_MIN windows whose mean window score is under `cluster_threshold` (default 0.38) is cut as a
 whole, however its single windows score. Smaller clusters keep the per-window rule. Clustering only ever
 labels more windows as other voices, never fewer, both live (turn end, trimming) and in plan_turn.
+Other print (`other_print`, default "shadow"): clusters the voiceprint alone cut, averaging at most
+`other_feed_max` (0.35), feed a running print of up to OTHER_PROTOTYPES decaying centroids (OtherPrint,
+memory only, half-life `other_half_life_s`). A user cluster under `other_ceiling` (0.55) that doesn't
+beat its print score by `other_margin` (0.05) is cut, as is a short turn's window, or a small
+cluster's, whose print score beats its own by `other_window_margin` (0.05), and a barge-in like it.
+"shadow" only logs what it would cut, true enforces it, false leaves 0a51235's behavior.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -95,6 +101,21 @@ TURN_AUDIO_KEEP = 30              # save_audio keeps this many turns
 CLUSTER_MIN = 3                   # windows a cluster needs to count as a speaker
 CLUSTER_THRESHOLD = 0.38          # a speaker's mean window score under this is other voices (`cluster_threshold`)
 CLUSTER_LINK = 0.30               # clusters less alike than this on average stay apart (`cluster_link`)
+OTHER_MODES = ("off", "shadow", "on")    # `other_print`: the running print of other voices
+OTHER_MARGIN = 0.05               # a cluster is the user's only if it beats the other print by this
+OTHER_WINDOW_MARGIN = 0.05        # a single window is other when the other print beats it by this
+OTHER_CEILING = 0.55              # at or above this voiceprint score, the other print never cuts
+OTHER_FEED_MAX = 0.35             # only clusters and windows at or under this feed the other print
+OTHER_HALF_LIFE_S = 300.0         # the other print halves every this many seconds
+OTHER_PROTOTYPES = 3              # voices the other print keeps apart
+OTHER_ACTIVE_WEIGHT = 6.0         # windows' worth a voice needs before it's used
+OTHER_MAX_WEIGHT = 60.0           # a voice's weight is capped here, so it fades within ≈17 min
+OTHER_DROP_WEIGHT = 1.0           # a voice lighter than this is forgotten
+OTHER_JOIN = 0.5                  # a feed this alike to a voice joins it, else starts a new one
+ANCHOR_MIN = 0.50                 # user clusters at or above this guard the other print...
+ANCHORS = 8                       # ...the last this many of them...
+ANCHOR_KEEP_S = 1800.0            # ...for this long: a feed that brings one within
+ANCHOR_MARGIN = 0.15              # this of the print (or other_margin if larger) is refused
 QUIET, UNKNOWN = "quiet", "unknown"
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
@@ -184,6 +205,7 @@ class SpeakerLog:
         self.windows = queue.Queue()            # (TurnWindows, start, audio), see TurnWindows
         self.after = queue.Queue(maxsize=AFTER_QUEUE)
         self.transcribe = None                  # set by the ear: the background transcriber for cut text
+        self.other_print = OtherPrint()         # other voices recently cut, memory only
         threading.Thread(target=self._work, daemon=True).start()
         threading.Thread(target=self._window_work, daemon=True).start()
         threading.Thread(target=self._after_work, daemon=True).start()
@@ -254,6 +276,7 @@ class SpeakerLog:
         min_s = number(body.get("min_s"), SHADOW_MIN_SPEECH_S)
         drop_min_s = number(body.get("drop_min_s"), DROP_MIN_S)
         link = number(body.get("cluster_link"), CLUSTER_LINK)
+        half_life = number(body.get("other_half_life_s"), OTHER_HALF_LIFE_S)
         return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
@@ -265,7 +288,13 @@ class SpeakerLog:
                 "save_audio": flag(body.get("save_audio"), False),
                 "cluster": flag(body.get("cluster"), True),
                 "cluster_threshold": number(body.get("cluster_threshold"), CLUSTER_THRESHOLD),
-                "cluster_link": link if -1.0 <= link <= 1.0 else CLUSTER_LINK}
+                "cluster_link": link if -1.0 <= link <= 1.0 else CLUSTER_LINK,
+                "other_print": _other_mode(body.get("other_print")),
+                "other_margin": number(body.get("other_margin"), OTHER_MARGIN),
+                "other_window_margin": number(body.get("other_window_margin"), OTHER_WINDOW_MARGIN),
+                "other_ceiling": number(body.get("other_ceiling"), OTHER_CEILING),
+                "other_feed_max": number(body.get("other_feed_max"), OTHER_FEED_MAX),
+                "other_half_life_s": half_life if half_life > 0 else OTHER_HALF_LIFE_S}
 
     def gate_settings(self):
         """(mode, threshold override or None)."""
@@ -359,6 +388,35 @@ class SpeakerLog:
         return {"score": round(score, 4), "threshold": threshold, "min_s": config["min_s"],
                 "would_pass": bool(speech_s < config["min_s"] or score >= threshold)}
 
+    def other_rule(self, config):
+        """The other print's rule for cluster_turn and the barge check: {mode, units (None while no
+        voice is active), margin, window_margin, ceiling}, or None when `other_print` is off."""
+        mode = config.get("other_print", "off")
+        if mode == "off":
+            return None
+        return {"mode": mode, "units": self.other_print.units(config["other_half_life_s"]),
+                "margin": config["other_margin"], "window_margin": config["other_window_margin"],
+                "ceiling": config["other_ceiling"]}
+
+    def feed_other(self, feed, config):
+        """Feed the other print one turn's (feeds, anchors) from print_feed. (fed, refused) windows."""
+        if not feed or config.get("other_print", "off") == "off":
+            return 0, 0
+        feeds, anchors = feed
+        fed, refused = self.other_print.feed(feeds, anchors, config["other_half_life_s"], config["other_margin"])
+        if fed:
+            voices = self.other_print.summary(config["other_half_life_s"])
+            self.log("other print: fed %d windows (%d voice%s: %s)"
+                     % (fed, len(voices), "" if len(voices) == 1 else "s",
+                        " + ".join("%.0f" % weight for weight, _ in voices)))
+        if refused:
+            self.log("other print: refused %d windows, too close to the user's recent voice" % refused)
+        return fed, refused
+
+    def _print_fields(self, config, fed, refused):
+        return {"mode": config["other_print"], "voices": self.other_print.summary(config["other_half_life_s"]),
+                "fed": fed, "refused": refused}
+
     def turn_windows(self, frame: int, config=None):
         """A TurnWindows for a new Mac-mic segment, or None when windows are off. The caller has
         already checked that the gate applies."""
@@ -417,16 +475,23 @@ class SpeakerLog:
         vectors = {} if windows.cluster else None
         listed = windows.listed(n, tail_audio=audio, vectors=vectors)
         clusters = None
+        feed = would = None
         if vectors is not None:
             started = time.perf_counter()
             listed, clusters = windows.clustered(listed, vectors)
             if clusters is not None:
                 clusters["cluster_ms"] = round((time.perf_counter() - started) * 1000, 2)
+                feed = clusters.pop("feed", None)
         probs = list(probs[:n])
         plan = plan_turn(n, windows.hop, listed, probs, windows.threshold, windows.drop_min_s, windows.frame,
                          cut_end=on_other)
         if plan is None:
             return {"text": transcribe(audio), "fallback": True, "audio": audio}
+        if clusters is not None and "print_listed" in clusters:     # shadow: what the print would do
+            shadow = plan_turn(n, windows.hop, clusters.pop("print_listed"), probs, windows.threshold,
+                               windows.drop_min_s, windows.frame, cut_end=on_other)
+            if shadow is not None and (shadow["outcome"], shadow["keep"]) != (plan["outcome"], plan["keep"]):
+                would = {"outcome": shadow["outcome"], "kept_s": shadow["kept_s"]}
         frame = windows.frame
         if plan["outcome"] == "drop":
             kept, text = audio[:0], ""
@@ -449,17 +514,21 @@ class SpeakerLog:
                       ", cut %d run%s" % (len(plan["cuts"]), "" if len(plan["cuts"]) == 1 else "s")
                       if plan["outcome"] == "split" else "", windows.threshold, scores,
                       ", clusters " + described if described else ""))
+        if would is not None:
+            summary += "; the other print would %s, kept %.1f s" % (would["outcome"], would["kept_s"])
         return {"text": text, "emit": plan["outcome"] != "drop" and bool(text), "audio": kept, "wall": wall,
                 "summary": summary, "clusters": described,
                 "job": {"kind": "windows", "audio": audio, "kept": kept, "wall": wall, "text": text,
                         "plan": plan, "listed": listed, "probs": probs, "frame": frame,
                         "threshold": windows.threshold, "config": windows.config,
-                        "embed_ms": list(windows.embed_ms), "clusters": clusters}}
+                        "embed_ms": list(windows.embed_ms), "clusters": clusters,
+                        "other_feed": feed, "would": would}}
 
-    def ignored(self, audio: np.ndarray, frame: int, config: dict) -> None:
-        """A stretch of a segment that only ever scored as other voices, trimmed by the ear."""
+    def ignored(self, audio: np.ndarray, frame: int, config: dict, forgotten=None, threshold=None) -> None:
+        """A stretch of a segment that only ever scored as other voices, trimmed by the ear.
+        `forgotten`: its windows' [(score, vector)] (TurnWindows.forgotten), which feed the other print."""
         self.after_turn({"kind": "ignored", "audio": audio, "wall": time.time(), "frame": frame,
-                         "config": config})
+                         "config": config, "forgotten": forgotten, "threshold": threshold})
 
     def after_turn(self, job: dict, emitted: bool = True) -> None:
         """Queue the slow, after-the-fact work for a decided turn: its speaker.jsonl lines, the
@@ -504,9 +573,23 @@ class SpeakerLog:
         frame = job["frame"]
         audio = job["audio"]
         if kind == "ignored":
+            printed = None
+            if config.get("other_print", "off") != "off":
+                forgotten = job.get("forgotten") or []
+                scores = [score for score, _ in forgotten]
+                vectors = [vector for _, vector in forgotten]
+                threshold = job.get("threshold")
+                found = cluster_turn(scores, vectors, threshold if threshold is not None else 0.0,
+                                     config["cluster_threshold"], config["cluster_link"])
+                printed = self._print_fields(config, *self.feed_other(
+                    print_feed(scores, vectors, found, config["other_feed_max"]), config))
+            if not config["log_cut_text"]:
+                return
             n = len(audio) // frame
             line = {"kind": "windows", "wall_clock": job["wall"], "model": MODEL_NAME, "outcome": "ignored",
                     "speech_s": round(len(audio) / SAMPLE_RATE, 2), "cut_s": round(len(audio) / SAMPLE_RATE, 2)}
+            if printed is not None:
+                line["other_print"] = printed
             if config["log_cut_text"]:
                 line["cut_text"] = self._cut_text(audio, [(0, n)], frame)
                 if line["cut_text"]:
@@ -515,6 +598,9 @@ class SpeakerLog:
             return
         plan = job["plan"]
         clusters = job.get("clusters")
+        printed = None
+        if config.get("other_print", "off") != "off" and config.get("cluster"):
+            printed = self._print_fields(config, *self.feed_other(job.get("other_feed"), config))
         cut_text = ""
         if config["log_cut_text"] and plan["cuts"]:
             cut_text = self._cut_text(audio, plan["cuts"], frame)
@@ -542,6 +628,7 @@ class SpeakerLog:
                 "windows": [[round(w[0] * fs, 2), round(w[1] * fs, 2),
                              round(w[2], 4) if isinstance(w[2], float) else w[2]]
                             + ([clusters["ids"][index]] if clusters else [])
+                            + ([clusters["s_other"][index]] if clusters and "s_other" in clusters else [])
                             for index, w in enumerate(job["listed"])],
                 "keep": [[round(lo * fs, 2), round(hi * fs, 2)] for lo, hi in plan["keep"]],
                 "cuts": [[round(lo * fs, 2), round(hi * fs, 2)] for lo, hi in plan["cuts"]],
@@ -550,6 +637,13 @@ class SpeakerLog:
             line.update(clusters=clusters["clusters"], cluster_link_max=clusters["link_max"],
                         cluster_ms=clusters.get("cluster_ms"), cluster_threshold=config["cluster_threshold"],
                         cluster_link=config["cluster_link"])
+            if "print_cut" in clusters:     # what the other print cut, or would cut in shadow
+                verb = "print_cut" if clusters["print_mode"] == "on" else "print_would_cut"
+                line[verb] = {"clusters": clusters["print_cut"], "windows": clusters["print_windows"]}
+        if job.get("would"):
+            line["print_would"] = job["would"]
+        if printed is not None:
+            line["other_print"] = printed
         if job["embed_ms"]:
             line["embed_ms"] = round(float(np.median(job["embed_ms"])), 1)
         if config["log_cut_text"]:
@@ -657,8 +751,19 @@ class BargeCheck:
                 if voiceprint is None:
                     verdict, why = "fail_open", "no voiceprint"
                 else:
-                    fields["score"] = round(float(np.dot(vector, voiceprint[0])), 4)
+                    score = float(np.dot(vector, voiceprint[0]))
+                    fields["score"] = round(score, 4)
                     verdict = "pass" if fields["score"] >= config["barge_threshold"] else "ignore"
+                    rule = self.speaker.other_rule(config)
+                    if rule is not None and rule["units"] is not None:
+                        s_other = float(np.max(rule["units"] @ np.asarray(vector, dtype=np.float64)))
+                        fields["s_other"] = round(s_other, 4)
+                        if (verdict == "pass" and score < rule["ceiling"]
+                                and s_other - score >= rule["window_margin"]):
+                            if rule["mode"] == "on":
+                                verdict, why = "ignore", "closer to other voices"
+                            else:
+                                fields["print_would"] = "ignore"
         except Exception as e:  # noqa: BLE001  (never take the ear down)
             verdict, why = "fail_open", str(e) or type(e).__name__
         self._decide(verdict, fields, why)
@@ -675,14 +780,150 @@ class BargeCheck:
                 self.line["why"] = why
             self.verdict = verdict
         score = self.line.get("score")
-        self.speaker.log("barge gate: %s %.2f s voice%s threshold %.2f, %.0f ms%s"
+        s_other = self.line.get("s_other")
+        self.speaker.log("barge gate: %s %.2f s voice%s threshold %.2f%s, %.0f ms%s"
                          % (verdict, self.voice_s, "" if score is None else " score %.2f" % score,
-                            self.line.get("barge_threshold", BARGE_THRESHOLD), latency_ms,
-                            " (%s)" % why if why else ""))
+                            self.line.get("barge_threshold", BARGE_THRESHOLD),
+                            "" if s_other is None else " print %.2f%s" % (
+                                s_other, " (would ignore)" if self.line.get("print_would") else ""),
+                            latency_ms, " (%s)" % why if why else ""))
         try:
             self.speaker._append(self.line)
         except Exception as e:  # noqa: BLE001
             self.speaker.log("barge gate: log write failed:", e)
+
+
+def _other_mode(value) -> str:
+    """`other_print`: "shadow" (the default), "on" or "off". true is "on", false is "off"."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("true", "on", "yes", "1"):
+            return "on"
+        if value in ("false", "off", "no", "0"):
+            return "off"
+        if value == "shadow":
+            return "shadow"
+    return "shadow"
+
+
+def _unit(vector):
+    return vector / max(float(np.linalg.norm(vector)), 1e-12)
+
+
+class OtherPrint:
+    """The running print of other voices: up to OTHER_PROTOTYPES decaying centroids of the windows the
+    voiceprint alone cut, one per recurring voice (the casters of a TV game). Memory only: it is never
+    logged or written anywhere, and starts empty with the ear.
+
+    feed() takes each cut cluster's summed window vectors. A feed joins the voice it is at least
+    OTHER_JOIN alike to, or starts a new one (replacing the lightest). Every voice's sum and weight
+    halve each `half_life` seconds, the weight is capped at OTHER_MAX_WEIGHT windows, and a voice is
+    used once it weighs OTHER_ACTIVE_WEIGHT windows. Anchors, the mean vectors of the user's recent
+    strong clusters, guard it: a feed after which any anchor's voiceprint score would beat its print
+    score by less than ANCHOR_MARGIN (or `margin` if larger) is refused, so the print never comes to
+    resemble the user."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.voices = []                # {"sum", "weight", "at": decayed to, "fed": last fed}
+        self.anchors = []               # (time, mean vector, voiceprint score)
+
+    def _decay(self, half_life):
+        now = self.clock()
+        for voice in self.voices:
+            factor = 0.5 ** (max(0.0, now - voice["at"]) / half_life)
+            voice["sum"], voice["weight"], voice["at"] = voice["sum"] * factor, voice["weight"] * factor, now
+        self.voices = [voice for voice in self.voices if voice["weight"] >= OTHER_DROP_WEIGHT]
+        self.anchors = [anchor for anchor in self.anchors if now - anchor[0] <= ANCHOR_KEEP_S][-ANCHORS:]
+        return now
+
+    def units(self, half_life):
+        """The active voices' unit vectors as rows, or None when there are none."""
+        with self.lock:
+            self._decay(half_life)
+            active = [_unit(voice["sum"]) for voice in self.voices if voice["weight"] >= OTHER_ACTIVE_WEIGHT]
+        return np.vstack(active) if active else None
+
+    def summary(self, half_life):
+        """[[weight in windows, seconds since last fed]] per voice, for the logs."""
+        with self.lock:
+            now = self._decay(half_life)
+            return [[round(voice["weight"], 1), round(now - voice["fed"])] for voice in self.voices]
+
+    def feed(self, feeds, anchors, half_life, margin):
+        """Add anchors [(mean vector, score)] then feeds [(summed vector, windows)]. (fed, refused) in windows."""
+        with self.lock:
+            now = self._decay(half_life)
+            for mean, score in anchors:
+                self.anchors.append((now, np.asarray(mean, dtype=np.float64), float(score)))
+            self.anchors = self.anchors[-ANCHORS:]
+            fed = refused = 0
+            for total, count in feeds:
+                if count <= 0:
+                    continue
+                trial = self._joined([dict(voice) for voice in self.voices],
+                                     np.asarray(total, dtype=np.float64), float(count), now)
+                if self._too_close(trial, max(margin, ANCHOR_MARGIN)):
+                    refused += count
+                    continue
+                self.voices = trial
+                fed += count
+            return fed, refused
+
+    @staticmethod
+    def _joined(voices, total, count, now):
+        unit = _unit(total)
+        best, alike = None, OTHER_JOIN
+        for voice in voices:
+            similarity = float(_unit(voice["sum"]) @ unit)
+            if similarity >= alike:
+                best, alike = voice, similarity
+        if best is None:
+            if len(voices) >= OTHER_PROTOTYPES:
+                voices.remove(min(voices, key=lambda voice: voice["weight"]))
+            best = {"sum": np.zeros_like(total), "weight": 0.0, "at": now}
+            voices.append(best)
+        best["sum"] = best["sum"] + total       # a new array: the trial never touches the kept voices
+        best["weight"] += count
+        best["fed"] = now
+        if best["weight"] > OTHER_MAX_WEIGHT:
+            scale = OTHER_MAX_WEIGHT / best["weight"]
+            best["sum"], best["weight"] = best["sum"] * scale, OTHER_MAX_WEIGHT
+        return voices
+
+    def _too_close(self, voices, margin):
+        """Whether any anchor would come within margin of these voices (all of them, active or not)."""
+        if not self.anchors or not voices:
+            return False
+        units = np.vstack([_unit(voice["sum"]) for voice in voices])
+        return any(score - float(np.max(units @ mean)) < margin for _, mean, score in self.anchors)
+
+
+def print_feed(scores, vectors, found, feed_max=OTHER_FEED_MAX):
+    """What one turn gives the other print, from cluster_turn's result over the same scores and vectors:
+    feeds [(summed vector, windows)] of each cluster the voiceprint alone cut (CLUSTER_MIN or more
+    windows, mean score at most feed_max), from only its windows at most feed_max themselves, and
+    anchors [(mean vector, score)] of its user clusters scoring ANCHOR_MIN or more."""
+    feeds, anchors = [], []
+    if not found:
+        return feeds, anchors
+    vectors = np.asarray(vectors, dtype=np.float64)
+    cut = set(found.get("print_cut", ()))
+    for entry in found["clusters"]:
+        cluster, size, mean, kind = entry[:4]
+        if cluster in cut:
+            continue                    # cut by the print itself: never feeds it, nor anchors
+        members = [index for index, owner in enumerate(found["ids"]) if owner == cluster]
+        if kind == "other" and size >= CLUSTER_MIN and mean <= feed_max:
+            low = [index for index in members if scores[index] <= feed_max]
+            if low:
+                feeds.append((vectors[low].sum(axis=0), len(low)))
+        elif kind == "user" and mean >= ANCHOR_MIN:
+            anchors.append((vectors[members].mean(axis=0), mean))
+    return feeds, anchors
 
 
 def _rounded(values):
@@ -823,34 +1064,82 @@ def cluster_windows(vectors, link=CLUSTER_LINK):
     return [order[o] for o in owner], link_max
 
 
-def cluster_turn(scores, vectors, window_threshold, cluster_threshold=CLUSTER_THRESHOLD, link=CLUSTER_LINK):
+def cluster_turn(scores, vectors, window_threshold, cluster_threshold=CLUSTER_THRESHOLD, link=CLUSTER_LINK,
+                 other=None):
     """Labels for a turn's scored windows from their speaker clusters, or None with fewer than
     CLUSTER_MIN of them. A cluster of CLUSTER_MIN or more windows is a speaker: "user" when its mean
     window score (its mean embedding against the voiceprint) is at least cluster_threshold, "other"
     below. A smaller one is "small" and its windows keep the per-window rule. A window is "other"
     when its cluster is, or when its own score is under window_threshold, so clusters only ever add
-    other voices. Returns {ids, labels, clusters: [[id, windows, mean score, kind]], link_max}."""
-    if len(scores) < CLUSTER_MIN:
+    other voices. Returns {ids, labels, clusters: [[id, windows, mean score, kind]], link_max}.
+
+    `other` is SpeakerLog.other_rule's {mode, units, margin, window_margin, ceiling}. With an active
+    other print (units not None), turns of any length are clustered, each cluster gets a fifth field,
+    its print score (its mean embedding against the closest voice in the print), and each window its
+    own in `s_other`. A user cluster under `ceiling` that doesn't beat its print score by `margin` is
+    one the print cuts (`print_cut`), and so is a window of a small cluster under `ceiling` whose
+    print score beats its own by `window_margin` (`print_windows`). `print_labels` are the labels with
+    those cuts. In mode "on" they are the labels and the cut clusters' kind is "other". In "shadow"
+    the labels are unchanged. The print only ever cuts more."""
+    active = other is not None and other.get("units") is not None
+    if len(scores) < (1 if active else CLUSTER_MIN):
         return None
     ids, link_max = cluster_windows(vectors, link)
-    clusters = []
+    units = other["units"] if active else None
+    matrix = np.asarray(vectors, dtype=np.float64) if active else None
+    clusters, print_cut = [], []
     for cluster in range(max(ids) + 1):
-        members = [score for score, owner in zip(scores, ids) if owner == cluster]
-        mean = float(np.mean(members))
+        members = [index for index, owner in enumerate(ids) if owner == cluster]
+        mean = float(np.mean([scores[index] for index in members]))
         kind = "small" if len(members) < CLUSTER_MIN else ("user" if mean >= cluster_threshold else "other")
-        clusters.append([cluster, len(members), round(mean, 4), kind])
+        entry = [cluster, len(members), round(mean, 4), kind]
+        if active:
+            s_other = float(np.max(units @ matrix[members].mean(axis=0)))
+            entry.append(round(s_other, 4))
+            if kind == "user" and mean < other["ceiling"] and mean - s_other < other["margin"]:
+                print_cut.append(cluster)
+        clusters.append(entry)
     labels = ["other" if clusters[owner][3] == "other" else _label(score, window_threshold)
               for score, owner in zip(scores, ids)]
-    return {"ids": ids, "labels": labels, "clusters": clusters,
-            "link_max": None if link_max is None else round(link_max, 4)}
+    found = {"ids": ids, "labels": labels, "clusters": clusters,
+             "link_max": None if link_max is None else round(link_max, 4)}
+    if not active:
+        return found
+    window_other = np.max(units @ matrix.T, axis=0)
+    print_labels, print_windows = list(labels), []
+    for index, (score, owner) in enumerate(zip(scores, ids)):
+        if labels[index] != "user":
+            continue
+        if owner in print_cut:
+            print_labels[index] = "other"
+        elif (clusters[owner][3] == "small" and score < other["ceiling"]
+              and float(window_other[index]) - score >= other["window_margin"]):
+            print_labels[index] = "other"
+            print_windows.append(index)
+    found.update(s_other=[round(float(value), 4) for value in window_other], print_cut=print_cut,
+                 print_windows=print_windows, print_labels=print_labels, print_mode=other["mode"])
+    if other["mode"] == "on":
+        found["labels"] = print_labels
+        for cluster in print_cut:
+            clusters[cluster][3] = "other"
+    return found
 
 
 def describe_clusters(clusters) -> str:
-    """"A 6x0.53 user, B 9x0.31 other" for the ear log, or "" without clusters."""
+    """"A 6x0.53 user, B 9x0.31 other" for the ear log, or "" without clusters. With the other print,
+    each also shows its print score: "B 18x0.41 other (print 0.62, cut)", or "would cut" in shadow."""
     if not clusters:
         return ""
-    return ", ".join("%s %dx%.2f %s" % (chr(65 + cid) if cid < 26 else str(cid), size, mean, kind)
-                     for cid, size, mean, kind in clusters["clusters"])
+    cut = set(clusters.get("print_cut", ()))
+    verb = "cut" if clusters.get("print_mode") == "on" else "would cut"
+    parts = []
+    for entry in clusters["clusters"]:
+        cid, size, mean, kind = entry[:4]
+        part = "%s %dx%.2f %s" % (chr(65 + cid) if cid < 26 else str(cid), size, mean, kind)
+        if len(entry) > 4:
+            part += " (print %.2f%s)" % (entry[4], ", " + verb if cid in cut else "")
+        parts.append(part)
+    return ", ".join(parts)
 
 
 class TurnWindows:
@@ -870,6 +1159,7 @@ class TurnWindows:
         self.cluster = bool(self.config.get("cluster"))
         self.cluster_threshold = self.config.get("cluster_threshold", CLUSTER_THRESHOLD)
         self.cluster_link = self.config.get("cluster_link", CLUSTER_LINK)
+        self.other_mode = self.config.get("other_print", "off") if self.cluster else "off"
         self.vectors = {}               # absolute start -> embedding, while clustering
         self.live = {}                  # absolute start -> "user" or "other" from the latest clusters
         self.hop = max(1, int(round(WINDOW_HOP_S * SAMPLE_RATE / frame)))
@@ -924,7 +1214,7 @@ class TurnWindows:
             live = {}
             try:
                 found = cluster_turn([item[1] for item in items], [item[2] for item in items],
-                                     self.threshold, self.cluster_threshold, self.cluster_link)
+                                     self.threshold, self.cluster_threshold, self.cluster_link, self._other())
                 if found is not None:
                     live = {item[0]: label for item, label in zip(items, found["labels"])}
             except Exception as e:  # noqa: BLE001  (the per-window labels stand)
@@ -934,6 +1224,10 @@ class TurnWindows:
         with self.lock:
             self.pending -= 1
             self.lock.notify_all()
+
+    def _other(self):
+        """The other print's rule for this segment's clusters, None when it's off."""
+        return self.speaker.other_rule(self.config) if self.other_mode != "off" else None
 
     def wait(self, timeout: float) -> bool:
         with self.lock:
@@ -995,17 +1289,36 @@ class TurnWindows:
 
     def clustered(self, listed, vectors):
         """The final labels of a turn's windows: listed with a fourth field, the label, on each
-        scored window, plus cluster_turn's result with `ids` lined up with listed. (listed, None)
-        unchanged with fewer than CLUSTER_MIN scored windows."""
+        scored window, plus cluster_turn's result with `ids` (and `s_other`) lined up with listed.
+        (listed, None) unchanged with fewer than CLUSTER_MIN scored windows and no active other
+        print. With the print on or in shadow, the result also carries `feed`, what the turn gives
+        the print (print_feed, vectors in memory only), and in shadow `print_listed`, listed with
+        the labels the print would give."""
         scored = [index for index, w in enumerate(listed) if isinstance(w[2], float) and w[0] in vectors]
-        found = cluster_turn([listed[index][2] for index in scored], [vectors[listed[index][0]] for index in scored],
-                             self.threshold, self.cluster_threshold, self.cluster_link)
+        scores = [listed[index][2] for index in scored]
+        matrix = [vectors[listed[index][0]] for index in scored]
+        found = cluster_turn(scores, matrix, self.threshold, self.cluster_threshold, self.cluster_link,
+                             self._other())
         if found is None:
             return listed, None
-        ids, labels = [None] * len(listed), [None] * len(listed)
-        for position, index in enumerate(scored):
-            ids[index], labels[index] = found["ids"][position], found["labels"][position]
-        found["ids"] = ids
+        if self.other_mode != "off":
+            found["feed"] = print_feed(scores, matrix, found, self.config.get("other_feed_max", OTHER_FEED_MAX))
+
+        def aligned(values):
+            out = [None] * len(listed)
+            for position, index in enumerate(scored):
+                out[index] = values[position]
+            return out
+
+        labels = aligned(found["labels"])
+        found["ids"] = aligned(found["ids"])
+        if "s_other" in found:
+            found["s_other"] = aligned(found["s_other"])
+            found["print_windows"] = [scored[position] for position in found["print_windows"]]
+            if found["print_mode"] == "shadow":
+                would = aligned(found["print_labels"])
+                found["print_listed"] = [w[:3] + (would[index],) if would[index] else w[:3]
+                                         for index, w in enumerate(listed)]
         return [w[:3] + (labels[index],) if labels[index] else w[:3] for index, w in enumerate(listed)], found
 
     def kept_audio(self, audio: np.ndarray) -> np.ndarray:
@@ -1040,6 +1353,14 @@ class TurnWindows:
         slot after a trim isn't left without a window (which plan_turn counts as the user's). With
         them off, as in a0fdc8b, only windows that start in the frames left."""
         return start + (self.size if self.cluster else 1) > self.offset
+
+    def forgotten(self, n: int):
+        """[(score, vector)] of the scored windows drop_before(n) will forget, for the other print."""
+        with self.lock:
+            limit = self.offset + max(0, min(n, len(self.frames)))
+            return [(score, self.vectors[start]) for start, score in sorted(self.scores.items())
+                    if isinstance(score, float) and start in self.vectors
+                    and not start + (self.size if self.cluster else 1) > limit]
 
     def drop_before(self, n: int) -> None:
         """Forget the first n frames (and every window that no longer counts, see _kept)."""

@@ -32,6 +32,9 @@ With the gate on, a segment is also scored in windows (speaker_log.TurnWindows):
 the user with a TV is split and only the user's stretches are transcribed, and a run of other voices
 counts as a pause for turn end, so a TV that never goes quiet can't hold a turn open. The windows are
 also clustered into speakers, so a TV voice whose single windows score like the user is still cut.
+The voices cut that way also build a running "other voices" print (speaker_log.OtherPrint, memory
+only), and a cluster that isn't clearly closer to the voiceprint than to it is cut too, as is a
+barge-in that sounds like it (`other_print`: "shadow" by default only logs what it would cut).
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
@@ -1460,8 +1463,10 @@ def main():
                     if windows is not None:           # only other voices so far: don't keep them
                         n_drop = windows.ignorable(windows.size + 2 * windows.hop + pre_n)
                         if n_drop:
-                            if windows.config["log_cut_text"]:
-                                speaker.ignored(np.concatenate(speech[:n_drop]), FRAME, windows.config)
+                            if windows.config["log_cut_text"] or windows.other_mode != "off":
+                                # the cut text, and the other print learns these voices
+                                speaker.ignored(np.concatenate(speech[:n_drop]), FRAME, windows.config,
+                                                windows.forgotten(n_drop), windows.threshold)
                             if ignored_s == 0.0:
                                 log("speaker windows: ignoring other voices")
                             ignored_s += n_drop * fs

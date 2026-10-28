@@ -21,6 +21,7 @@ import rumps
 import away_menu
 import phone_contracts
 import phone_menu
+import voice_start
 from bridge_auto import AwayAutostart
 from phone_bridge import PhoneBridge
 
@@ -129,6 +130,9 @@ class App(rumps.App):
         self.engine = Engine()
         self.status = rumps.MenuItem("Starting engine…")
         self.toggle = rumps.MenuItem("Stop engine", callback=self.on_toggle)
+        self.start_voice = rumps.MenuItem(voice_start.TITLE)
+        self.start_rows = None                     # the last rows drawn, so the submenu is rebuilt only on change
+        self.start_checked = 0.0
         self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
         self.bridge = PhoneBridge()
         self.away_autostart = AwayAutostart(self.bridge, log=self.log)
@@ -143,7 +147,7 @@ class App(rumps.App):
                      self.away_status, self.away_toggle, self.bridge_item):
             self.phone_menu.add(rumps.separator if item is None else item)
         self.menu = [self.status,                                  # what Larmor is doing
-                     None, self.pause, self.toggle,                # voice
+                     None, self.start_voice, self.pause, self.toggle,   # voice
                      None, self.phone_menu,                         # phone: pairing, Away, bridge
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
@@ -180,6 +184,7 @@ class App(rumps.App):
         self.away_toggle.title = away_menu.toggle_title(away["on"])
         self.phone_status.title = phone_menu.status_line(phone_menu.is_paired(), bridge_running)
         ready = st == "ready"
+        self.refresh_start_voice(ready)
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
         if just_ready:
@@ -187,6 +192,50 @@ class App(rumps.App):
                 rumps.notification("Larmor", "Ready", "Voice mode is ready. Type /larmor in your agent.")
             except RuntimeError as e:                  # no Info.plist next to the venv's python
                 print(f"ready notification failed: {e}", file=sys.stderr, flush=True)
+
+    def refresh_start_voice(self, ready: bool):
+        """Redraws the Start voice rows (at most every 4 s: it reads the session files and asks
+        iTerm nothing). A failure here must not take the menu bar down."""
+        if time.time() - self.start_checked < 4:
+            return
+        self.start_checked = time.time()
+        try:
+            rows = voice_start.rows(voice_start.live_sessions(), voice_start.last_voice(),
+                                    voice_start.voice_state(), ready, voice_start.find_it2())
+        except Exception as e:  # noqa: BLE001
+            self.log("start voice rows failed:", e)
+            return
+        key = [(r["title"], r["enabled"], r["session"] and r["session"]["id"]) for r in rows]
+        if key == self.start_rows:
+            return
+        self.start_rows = key
+        # rumps' clear() fails on an item with no submenu yet, as this one is before its first rows
+        if getattr(self.start_voice, "_menu", None) is not None:
+            self.start_voice.clear()
+        for row in rows:
+            item = rumps.MenuItem(row["title"])
+            if row["enabled"]:
+                item.set_callback(self.on_start_voice)
+                item.session = row["session"]
+            self.start_voice.add(item)
+
+    def on_start_voice(self, sender):
+        """Types /larmor into the chosen session's tab, then checks voice came on. Runs off the
+        menu thread: the typing waits on iTerm, the check on the session."""
+        session = sender.session
+
+        def work():
+            why = voice_start.start_in(session)
+            if not why and not voice_start.confirmed(session["id"]):
+                why = "Typed /larmor into %s, but voice didn't start. Check that tab." % session["name"]
+            if why:
+                self.log("start voice:", why)
+                try:
+                    rumps.notification("Larmor", "Voice didn't start", why)
+                except RuntimeError:               # no Info.plist next to the venv's python
+                    pass
+
+        threading.Thread(target=work, daemon=True).start()
 
     def set_symbol(self, name: str):
         if name == self.symbol:

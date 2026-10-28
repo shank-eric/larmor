@@ -11,9 +11,22 @@ Any exception => exit 0. Never blocks anything.
 import json
 import os
 import sys
+import time
 
 SESSION = os.path.expanduser("~/.larmor/session")
+LAST = os.path.expanduser("~/.larmor/last-voice.json")
 _SAID = []
+
+
+def _remember(sid, cwd) -> None:
+    """The last session that held voice mode, for the menu bar's "Start voice" (it survives end_voice)."""
+    try:
+        tmp = LAST + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"session_id": sid, "cwd": cwd or "", "at": time.time()}, f)
+        os.replace(tmp, LAST)
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -30,6 +43,7 @@ def main() -> int:
         with open(tmp, "w") as f:
             json.dump(s, f)
         os.replace(tmp, SESSION)
+        _remember(sid, payload.get("cwd"))
     return 0
 
 

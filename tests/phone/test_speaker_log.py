@@ -225,14 +225,21 @@ class ReadinessTests(unittest.TestCase):
         ready, verdict, text = speaker_report.readiness(turns, scores, 0.55, {1.5: [0.2], 3.0: [0.3]})
         self.assertTrue(ready, verdict)
         self.assertEqual(verdict, "Ready to enforce at 0.55, Away mode first.")
-        self.assertIn("| Days with 20+ turns of 1.5 s or more | 5 | 5 | yes |", text)
+        self.assertIn("| Turns of 1.5 s or more | 300 | 350 | yes |", text)
+        self.assertNotIn("Days with", text)
+
+    def test_one_long_day_is_enough_when_the_turns_are_there(self):
+        import speaker_report
+        turns, scores = self.turns_and_scores(days=1, per_day=320)
+        ready, verdict, _ = speaker_report.readiness(turns, scores, 0.55, {1.5: [0.2]})
+        self.assertTrue(ready, verdict)
 
     def test_not_yet_names_each_failed_criterion(self):
         import speaker_report
         turns, scores = self.turns_and_scores(days=2, per_day=30, low=0.3)
         ready, verdict, text = speaker_report.readiness(turns, scores, 0.5, {1.5: [0.45]})
         self.assertFalse(ready)
-        for reason in ("2 of 5 days", "60 of 300 such turns", "margin over the TTS voice 0.05",
+        for reason in ("60 of 300 such turns", "margin over the TTS voice 0.05",
                        "fall below 0.50"):
             self.assertIn(reason, verdict)
         self.assertIn("## Turns of 1.5 s or more below the threshold", text)

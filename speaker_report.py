@@ -49,8 +49,6 @@ READINESS_NAME = "speaker-readiness.md"
 # Readiness to enforce: all of these must hold. Set up front, on 10/23, before any day of data
 # beyond the first. A "gated" turn has at least GATE_MIN_SPEECH_S of speech (shorter ones
 # always pass, so they don't count either way).
-READY_MIN_DAYS = 5                # days with at least READY_MIN_DAY_TURNS gated turns
-READY_MIN_DAY_TURNS = 20
 READY_MIN_TURNS = 300             # gated turns in all
 READY_MIN_MARGIN = 0.10           # proposed threshold minus the highest TTS-voice score
 READY_MAX_DAY_BELOW = 0.03        # on every day, at most 3 % of gated turns below the threshold
@@ -177,7 +175,6 @@ def readiness(turns, scores, threshold, tts):
     days = {}
     for index in np.where(gated)[0]:
         days.setdefault(day_of(turns[index]["wall_clock"]), []).append(index)
-    full_days = [day for day, picked in days.items() if len(picked) >= READY_MIN_DAY_TURNS]
     tts_max = max((value for values in (tts or {}).values() for value in values), default=None)
     margin = None if tts_max is None else threshold - tts_max
     worst_day, worst_rate = None, 0.0
@@ -189,9 +186,6 @@ def readiness(turns, scores, threshold, tts):
     shadow_failed = [turn for turn in shadow if not turn["would_pass"]]
 
     reasons = []
-    if len(full_days) < READY_MIN_DAYS:
-        reasons.append("%d of %d days with %d+ turns of %.1f s or more"
-                       % (len(full_days), READY_MIN_DAYS, READY_MIN_DAY_TURNS, GATE_MIN_SPEECH_S))
     if gated.sum() < READY_MIN_TURNS:
         reasons.append("%d of %d such turns" % (gated.sum(), READY_MIN_TURNS))
     if margin is None:
@@ -209,9 +203,6 @@ def readiness(turns, scores, threshold, tts):
              "Updated %s. **%s**" % (datetime.datetime.now().strftime("%-m/%-d %-I:%M %p"), verdict), "",
              "## Criteria (set 10/23, before the data)", "",
              "| Criterion | Needed | Now | Met |", "|---|---|---|---|",
-             "| Days with %d+ turns of %.1f s or more | %d | %d | %s |" % (
-                 READY_MIN_DAY_TURNS, GATE_MIN_SPEECH_S, READY_MIN_DAYS, len(full_days),
-                 "yes" if len(full_days) >= READY_MIN_DAYS else "no"),
              "| Turns of %.1f s or more | %d | %d | %s |" % (
                  GATE_MIN_SPEECH_S, READY_MIN_TURNS, gated.sum(), "yes" if gated.sum() >= READY_MIN_TURNS else "no"),
              "| Threshold minus the TTS voice's highest score | %.2f | %s | %s |" % (

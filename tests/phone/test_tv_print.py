@@ -6,7 +6,9 @@ window also carries a shared room direction, so the user and a caster are ≈0.2
 cluster_link_max values were. Larmor's Python 3.12+; under Apple's 3.9 these tests skip.
 """
 import json
+import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -35,7 +37,6 @@ ERIC_58 = [0.6325, 0.6213, 0.5001]                                              
 ERIC_65 = [0.5961, 0.6957, 0.7354, 0.668, 0.7315, 0.6525, 0.7294, 0.6668, 0.6446, 0.7023, 0.6738,
            0.6788, 0.5628, 0.5801, 0.5805, 0.6001, 0.6635, 0.6671, 0.5927]       # 18:33:19 B
 POISON = [0.25, 0.30, 0.33, 0.28, 0.31, 0.27]     # the user's own voice, scoring like the TV
-HALF_LIFE = 300.0
 
 
 def direction(name):
@@ -57,7 +58,7 @@ def mic(score, voice, rng, room=0.5, spread=1.2):
 
 
 def rule(other, mode="on"):
-    return {"mode": mode, "units": other.units(HALF_LIFE), "margin": 0.05, "window_margin": 0.05, "ceiling": 0.55}
+    return {"mode": mode, "units": other.units(), "margin": 0.05, "window_margin": 0.05, "ceiling": 0.55}
 
 
 class Clock:
@@ -74,7 +75,7 @@ def turn(other, scores, voice, rng, clock=None):
         clock.now += 10.0
     vectors = [mic(s, voice, rng) for s in scores]
     found = speaker_log.cluster_turn(scores, vectors, 0.33)
-    return other.feed(*speaker_log.print_feed(scores, vectors, found), HALF_LIFE, 0.05)
+    return other.feed(*speaker_log.print_feed(scores, vectors, found), 0.05)
 
 
 def warmed(rng, anchors=True):
@@ -167,7 +168,7 @@ class RuleTests(unittest.TestCase):
         rng = np.random.default_rng(8)
         vectors = [mic(s, CASTER, rng) for s in LEAK]
         empty = speaker_log.OtherPrint()
-        self.assertIsNone(empty.units(HALF_LIFE))
+        self.assertIsNone(empty.units())
         self.assertEqual(speaker_log.cluster_turn(LEAK, vectors, 0.33, 0.38, 0.30, rule(empty)),
                          speaker_log.cluster_turn(LEAK, vectors, 0.33, 0.38, 0.30))
 
@@ -201,14 +202,14 @@ class FeedTests(unittest.TestCase):
             with self.subTest(seed=seed):
                 rng = np.random.default_rng(seed)
                 other, clock = warmed(rng)
-                before = other.units(HALF_LIFE)
+                before = other.units()
                 refused = 0
                 for _ in range(20):
                     fed, refusal = turn(other, POISON, ERIC, rng, clock)
                     self.assertEqual(fed, 0)
                     refused += refusal
                 self.assertGreater(refused, 0)
-                after = other.units(HALF_LIFE)
+                after = other.units()
                 self.assertEqual(after.shape, before.shape)
                 self.assertGreater(float(np.min(np.sum(after * before, axis=1))), 0.99)
 
@@ -223,15 +224,15 @@ class FeedTests(unittest.TestCase):
             found = speaker_log.cluster_turn(scores, vectors, 0.33, 0.38, 0.30, poisoned)
             self.assertEqual(found["print_cut"], [], "the ceiling holds")
 
-    def test_the_print_fades_and_expires(self):
+    def test_a_voice_is_forgotten_after_idle_hours_without_a_confident_match(self):
         rng = np.random.default_rng(5)
         other, clock = warmed(rng)
-        self.assertIsNotNone(other.units(HALF_LIFE))
-        clock.now += 20 * 60
-        self.assertIsNone(other.units(HALF_LIFE), "inactive 20 minutes after the TV stopped")
-        clock.now += 40 * 60
-        self.assertEqual(other.summary(HALF_LIFE), [])
-        self.assertEqual(other.anchors, [])
+        clock.now += 71 * 3600
+        self.assertIsNotNone(other.units(), "still active after 71 idle hours")
+        clock.now += 2 * 3600
+        self.assertIsNone(other.units())
+        self.assertEqual(other.summary(), [])
+        self.assertEqual(other.anchors, [], "the anchors go on the same clock")
 
     def test_voices_are_kept_apart_up_to_three(self):
         rng = np.random.default_rng(9)
@@ -242,6 +243,151 @@ class FeedTests(unittest.TestCase):
                 turn(other, [0.30, 0.25, 0.28, 0.31, 0.27, 0.29], voice, rng, clock)
         self.assertEqual(len(other.voices), speaker_log.OTHER_PROTOTYPES)
         self.assertTrue(all(voice["weight"] <= speaker_log.OTHER_MAX_WEIGHT for voice in other.voices))
+
+
+@unittest.skipIf(speaker_log is None, SKIP)
+class SavedPrintTests(unittest.TestCase):
+    """The print across ear restarts: ~/.larmor/other-print.json, voices and anchors, mode 600."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / speaker_log.OTHER_PRINT_NAME
+        self.messages = []
+
+    def saved(self, seed=0, anchors=True):
+        """A print warmed as before the leak, saved, and the clock it was saved on."""
+        rng = np.random.default_rng(seed)
+        clock = Clock()
+        other = speaker_log.OtherPrint(clock=clock, path=self.path, log=self.messages.append)
+        if anchors:
+            turn(other, ERIC_65, ERIC, rng, clock)
+        for scores in TV_BEFORE:
+            turn(other, scores, CASTER, rng, clock)
+        other._save(clock.now, force=True)
+        return other, clock, rng
+
+    def reload(self, clock):
+        return speaker_log.OtherPrint(clock=clock, path=self.path, log=self.messages.append)
+
+    def test_a_round_trip_keeps_voices_and_anchors_mode_600(self):
+        before, clock, _ = self.saved()
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], [self.path.name], "no temp file left")
+        after = self.reload(clock)
+        self.assertTrue(np.allclose(after.units(), before.units(), atol=1e-5))
+        self.assertEqual(len(after.anchors), len(before.anchors))
+        self.assertTrue(np.allclose(after.anchors[0][1], before.anchors[0][1], atol=1e-5))
+        self.assertTrue(any(m.startswith("other print: loaded 1 voice") for m in self.messages), self.messages)
+
+    def test_the_file_is_written_at_most_every_thirty_seconds(self):
+        other, clock, rng = self.saved()
+        written = self.path.read_text()
+        clock.now += 1.0
+        self.assertGreater(other.feed(*speaker_log.print_feed(
+            TV_BEFORE[0], [mic(s, CASTER, rng) for s in TV_BEFORE[0]],
+            speaker_log.cluster_turn(TV_BEFORE[0], [mic(s, CASTER, rng) for s in TV_BEFORE[0]], 0.33)))[0], 0)
+        self.assertEqual(self.path.read_text(), written)
+        clock.now += speaker_log.OTHER_SAVE_S
+        turn(other, TV_BEFORE[0], CASTER, rng)
+        self.assertNotEqual(self.path.read_text(), written)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_idle_expiry_across_a_restart(self):
+        _, clock, _ = self.saved()
+        clock.now += 71 * 3600
+        self.assertIsNotNone(self.reload(clock).units(), "71 idle hours: still active after the restart")
+        clock.now += 2 * 3600
+        after = self.reload(clock)
+        self.assertIsNone(after.units())
+        self.assertEqual(after.anchors, [])
+        self.assertFalse(self.path.exists(), "an all-idle file is removed")
+        self.assertIn("other print: the saved voices had gone idle, starting empty", self.messages)
+
+    def test_a_qualifying_match_renews_the_idle_clock_across_a_restart(self):
+        other, clock, rng = self.saved()
+        clock.now += 70 * 3600
+        renewed = self.reload(clock)
+        turn(renewed, TV_BEFORE[2], CASTER, rng)        # the same caster, cut by the voiceprint at 0.25
+        self.assertEqual(renewed.voices[0]["renewed"], clock.now)
+        renewed._save(clock.now, force=True)
+        clock.now += 70 * 3600                          # 140 hours after it was learned
+        self.assertIsNotNone(self.reload(clock).units())
+
+    def test_a_cut_made_only_by_the_print_never_renews_or_feeds_it(self):
+        other, clock, rng = self.saved()
+        clock.now += 70 * 3600
+        renewed_at = other.voices[0]["renewed"]
+        weight = other.voices[0]["weight"]
+        vectors = [mic(s, CASTER, rng) for s in LEAK]
+        found = speaker_log.cluster_turn(LEAK, vectors, 0.33, 0.38, 0.30, rule(other))
+        self.assertTrue(found["print_cut"])
+        feeds, anchors = speaker_log.print_feed(LEAK, vectors, found)
+        self.assertEqual(feeds, [], "the print's own cut")
+        base = speaker_log.cluster_turn(LEAK, vectors, 0.33, 0.38, 0.30)     # the trim path's recluster
+        self.assertEqual(speaker_log.print_feed(LEAK, vectors, base)[0], [], "0.41 is over other_feed_max")
+        other.feed(feeds, anchors)
+        self.assertEqual((other.voices[0]["renewed"], other.voices[0]["weight"]), (renewed_at, weight))
+        clock.now += 3 * 3600
+        self.assertIsNone(other.units(), "it went idle all the same")
+
+    def test_a_loose_match_blends_in_without_renewing(self):
+        other, clock, rng = self.saved()
+        renewed_at = other.voices[0]["renewed"]
+        unit = speaker_log._unit(other.voices[0]["sum"])
+        loose = 0.55 * unit + np.sqrt(1 - 0.55 ** 2) * sw.unit(7)        # 0.55 alike: joins, doesn't renew
+        clock.now += 60.0
+        self.assertEqual(other.feed([(loose * 3, 3)], [])[0], 3)
+        self.assertEqual(len(other.voices), 1)
+        self.assertEqual(other.voices[0]["renewed"], renewed_at)
+
+    def test_a_saved_voice_that_fails_the_reloaded_anchors_is_dropped(self):
+        other, clock, rng = self.saved()
+        poison = [mic(s, ERIC, rng) for s in POISON]
+        other.voices.append({"sum": np.sum(poison, axis=0), "weight": 6.0, "created": clock.now,
+                             "renewed": clock.now, "fed": clock.now})      # slipped past the guard
+        other._save(clock.now, force=True)
+        body = json.loads(self.path.read_text())
+        self.assertEqual((len(body["voices"]), len(body["anchors"])), (2, 1))
+        after = self.reload(clock)
+        self.assertIsNotNone(after.units())
+        self.assertEqual(len(after.voices), 1, "the user's own voice is dropped on load")
+        self.assertIn("other print: dropped 1 saved voice too close to the user's voice", self.messages)
+        self.assertEqual(len(json.loads(self.path.read_text())["voices"]), 1, "and the file rewritten")
+
+    def test_a_corrupt_or_wrong_file_loads_empty(self):
+        for body in ("{not json", json.dumps({"model": "other", "voices": []}),
+                     json.dumps({"model": speaker_log.MODEL_NAME, "voices": [{"sum": [0.1] * 3, "weight": 6,
+                                 "created": 1, "renewed": 1, "fed": 1}]})):
+            with self.subTest(body=body[:20]):
+                self.messages.clear()
+                self.path.write_text(body)
+                clock = Clock()
+                other = self.reload(clock)
+                self.assertIsNone(other.units())
+                self.assertEqual(len([m for m in self.messages if "ignored an unreadable" in m]), 1)
+                turn(other, TV_BEFORE[0], CASTER, np.random.default_rng(1))
+                self.assertEqual(json.loads(self.path.read_text())["model"], speaker_log.MODEL_NAME)
+
+    def test_off_never_reads_or_writes_the_file(self):
+        _, clock, _ = self.saved()
+        written = self.path.read_text()
+        base = Path(self.tmp.name)
+        (base / speaker_log.VOICEPRINT_NAME).write_text(json.dumps(
+            {"model": speaker_log.MODEL_NAME, "threshold": 0.33, "vector": list(sw.unit(0))}))
+        (base / speaker_log.GATE_FILE).write_text(json.dumps({"mode": "on", "other_print": False}))
+        speaker = speaker_log.SpeakerLog(base, embedder=LeakEmbedder(), log=self.messages.append)
+        speaker._daily_readiness = lambda: None
+        speaker.other_print.clock = clock
+        self.messages.clear()
+        config = speaker.gate_config()
+        self.assertIsNone(speaker.other_rule(config))
+        self.assertEqual(speaker.feed_other(([(np.ones(256), 6)], []), config), (0, 0))
+        self.assertFalse(speaker.other_print.loaded)
+        self.assertEqual(self.path.read_text(), written)
+        self.assertEqual(self.messages, [])
+        (base / speaker_log.GATE_FILE).write_text(json.dumps({"mode": "on"}))
+        self.assertIsNotNone(speaker.other_rule(speaker.gate_config())["units"], "shadow loads it")
 
 
 class LeakEmbedder:
@@ -284,11 +430,11 @@ class SpeakerTests(sw.SpeakerSide):
         config = self.speaker(LeakEmbedder()).gate_config()
         self.assertEqual(config["other_print"], "shadow")
         self.assertEqual((config["other_margin"], config["other_window_margin"], config["other_ceiling"],
-                          config["other_feed_max"], config["other_half_life_s"]), (0.05, 0.05, 0.55, 0.35, 300.0))
+                          config["other_feed_max"], config["other_print_idle_h"]), (0.05, 0.05, 0.55, 0.35, 72.0))
         for value, mode in ((True, "on"), (False, "off"), ("on", "on"), ("off", "off"), ("x", "shadow")):
             config = self.speaker(LeakEmbedder(), gate={"mode": "on", "other_print": value,
-                                                        "other_half_life_s": -1}).gate_config()
-            self.assertEqual((config["other_print"], config["other_half_life_s"]), (mode, 300.0))
+                                                        "other_print_idle_h": -1}).gate_config()
+            self.assertEqual((config["other_print"], config["other_print_idle_h"]), (mode, 72.0))
 
     def test_shadow_logs_what_the_print_would_cut_and_cuts_nothing(self):
         embedder = LeakEmbedder()

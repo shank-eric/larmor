@@ -41,7 +41,8 @@ whole, however its single windows score. Smaller clusters keep the per-window ru
 labels more windows as other voices, never fewer, both live (turn end, trimming) and in plan_turn.
 Other print (`other_print`, default "shadow"): clusters the voiceprint alone cut, averaging at most
 `other_feed_max` (0.35), feed a running print of up to OTHER_PROTOTYPES decaying centroids (OtherPrint,
-memory only, half-life `other_half_life_s`). A user cluster under `other_ceiling` (0.55) that doesn't
+kept in ~/.larmor/other-print.json, each voice until `other_print_idle_h` (72) without a confident
+match). A user cluster under `other_ceiling` (0.55) that doesn't
 beat its print score by `other_margin` (0.05) is cut, as is a short turn's window, or a small
 cluster's, whose print score beats its own by `other_window_margin` (0.05), and a barge-in like it.
 "shadow" only logs what it would cut, true enforces it, false leaves 0a51235's behavior.
@@ -106,16 +107,17 @@ OTHER_MARGIN = 0.05               # a cluster is the user's only if it beats the
 OTHER_WINDOW_MARGIN = 0.05        # a single window is other when the other print beats it by this
 OTHER_CEILING = 0.55              # at or above this voiceprint score, the other print never cuts
 OTHER_FEED_MAX = 0.35             # only clusters and windows at or under this feed the other print
-OTHER_HALF_LIFE_S = 300.0         # the other print halves every this many seconds
+OTHER_IDLE_H = 72.0               # a voice not renewed for this many hours is forgotten (`other_print_idle_h`)
+OTHER_RENEW = 0.6                 # a qualifying feed this alike to a voice renews its idle clock
 OTHER_PROTOTYPES = 3              # voices the other print keeps apart
 OTHER_ACTIVE_WEIGHT = 6.0         # windows' worth a voice needs before it's used
-OTHER_MAX_WEIGHT = 60.0           # a voice's weight is capped here, so it fades within ≈17 min
-OTHER_DROP_WEIGHT = 1.0           # a voice lighter than this is forgotten
+OTHER_MAX_WEIGHT = 60.0           # a voice's weight is capped here, so new feeds keep blending in
 OTHER_JOIN = 0.5                  # a feed this alike to a voice joins it, else starts a new one
 ANCHOR_MIN = 0.50                 # user clusters at or above this guard the other print...
-ANCHORS = 8                       # ...the last this many of them...
-ANCHOR_KEEP_S = 1800.0            # ...for this long: a feed that brings one within
-ANCHOR_MARGIN = 0.15              # this of the print (or other_margin if larger) is refused
+ANCHORS = 8                       # ...the last this many of them (kept on the same idle clock):
+ANCHOR_MARGIN = 0.15              # a feed that brings one within this of the print (or other_margin) is refused
+OTHER_PRINT_NAME = "other-print.json"   # voices and anchors across ear restarts, mode 600
+OTHER_SAVE_S = 30.0               # the file is rewritten at most this often, after a feed
 QUIET, UNKNOWN = "quiet", "unknown"
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
@@ -205,7 +207,8 @@ class SpeakerLog:
         self.windows = queue.Queue()            # (TurnWindows, start, audio), see TurnWindows
         self.after = queue.Queue(maxsize=AFTER_QUEUE)
         self.transcribe = None                  # set by the ear: the background transcriber for cut text
-        self.other_print = OtherPrint()         # other voices recently cut, memory only
+        # other voices recently cut, saved to other-print.json across restarts (anchors never are)
+        self.other_print = OtherPrint(path=self.home / OTHER_PRINT_NAME, log=log)
         threading.Thread(target=self._work, daemon=True).start()
         threading.Thread(target=self._window_work, daemon=True).start()
         threading.Thread(target=self._after_work, daemon=True).start()
@@ -276,7 +279,7 @@ class SpeakerLog:
         min_s = number(body.get("min_s"), SHADOW_MIN_SPEECH_S)
         drop_min_s = number(body.get("drop_min_s"), DROP_MIN_S)
         link = number(body.get("cluster_link"), CLUSTER_LINK)
-        half_life = number(body.get("other_half_life_s"), OTHER_HALF_LIFE_S)
+        idle_h = number(body.get("other_print_idle_h"), OTHER_IDLE_H)
         return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
@@ -294,7 +297,7 @@ class SpeakerLog:
                 "other_window_margin": number(body.get("other_window_margin"), OTHER_WINDOW_MARGIN),
                 "other_ceiling": number(body.get("other_ceiling"), OTHER_CEILING),
                 "other_feed_max": number(body.get("other_feed_max"), OTHER_FEED_MAX),
-                "other_half_life_s": half_life if half_life > 0 else OTHER_HALF_LIFE_S}
+                "other_print_idle_h": idle_h if idle_h > 0 else OTHER_IDLE_H}
 
     def gate_settings(self):
         """(mode, threshold override or None)."""
@@ -394,7 +397,7 @@ class SpeakerLog:
         mode = config.get("other_print", "off")
         if mode == "off":
             return None
-        return {"mode": mode, "units": self.other_print.units(config["other_half_life_s"]),
+        return {"mode": mode, "units": self.other_print.units(config["other_print_idle_h"] * 3600.0),
                 "margin": config["other_margin"], "window_margin": config["other_window_margin"],
                 "ceiling": config["other_ceiling"]}
 
@@ -403,9 +406,10 @@ class SpeakerLog:
         if not feed or config.get("other_print", "off") == "off":
             return 0, 0
         feeds, anchors = feed
-        fed, refused = self.other_print.feed(feeds, anchors, config["other_half_life_s"], config["other_margin"])
+        idle_s = config["other_print_idle_h"] * 3600.0
+        fed, refused = self.other_print.feed(feeds, anchors, config["other_margin"], idle_s)
         if fed:
-            voices = self.other_print.summary(config["other_half_life_s"])
+            voices = self.other_print.summary(idle_s)
             self.log("other print: fed %d windows (%d voice%s: %s)"
                      % (fed, len(voices), "" if len(voices) == 1 else "s",
                         " + ".join("%.0f" % weight for weight, _ in voices)))
@@ -414,7 +418,8 @@ class SpeakerLog:
         return fed, refused
 
     def _print_fields(self, config, fed, refused):
-        return {"mode": config["other_print"], "voices": self.other_print.summary(config["other_half_life_s"]),
+        return {"mode": config["other_print"],
+                "voices": self.other_print.summary(config["other_print_idle_h"] * 3600.0),
                 "fed": fed, "refused": refused}
 
     def turn_windows(self, frame: int, config=None):
@@ -813,64 +818,89 @@ def _unit(vector):
 
 
 class OtherPrint:
-    """The running print of other voices: up to OTHER_PROTOTYPES decaying centroids of the windows the
-    voiceprint alone cut, one per recurring voice (the casters of a TV game). Memory only: it is never
-    logged or written anywhere, and starts empty with the ear.
+    """The running print of other voices: up to OTHER_PROTOTYPES centroids of the windows the voiceprint
+    alone cut, one per recurring voice (the casters of a TV game), kept for days.
 
-    feed() takes each cut cluster's summed window vectors. A feed joins the voice it is at least
-    OTHER_JOIN alike to, or starts a new one (replacing the lightest). Every voice's sum and weight
-    halve each `half_life` seconds, the weight is capped at OTHER_MAX_WEIGHT windows, and a voice is
-    used once it weighs OTHER_ACTIVE_WEIGHT windows. Anchors, the mean vectors of the user's recent
-    strong clusters, guard it: a feed after which any anchor's voiceprint score would beat its print
-    score by less than ANCHOR_MARGIN (or `margin` if larger) is refused, so the print never comes to
-    resemble the user."""
+    feed() takes each cut cluster's summed window vectors, only from clusters that already qualify
+    (print_feed: cut by the voiceprint alone at `other_feed_max` or less, never by the print). A feed
+    joins the voice it is at least OTHER_JOIN alike to, or starts a new one (replacing the one renewed
+    longest ago). A voice's weight counts its windows, capped at OTHER_MAX_WEIGHT so new feeds keep
+    blending in, and it is used once it weighs OTHER_ACTIVE_WEIGHT. Its idle clock is renewed only by
+    a feed at least OTHER_RENEW alike to it; after `idle_s` without one it is forgotten. A cut made by
+    the print never feeds or renews it, so it can't keep itself alive on what it cut.
 
-    def __init__(self, clock=time.monotonic):
+    Anchors, the mean vectors of the user's recent strong clusters (the last ANCHORS, on the same idle
+    clock), guard it: a feed after which any anchor's voiceprint score would beat its print score by
+    less than ANCHOR_MARGIN (or `margin` if larger) is refused, and a new anchor drops any voice already
+    that close, so the print never comes to resemble the user.
+
+    With a `path`, voices and anchors are kept in that file (as sensitive as voiceprint-trial.json:
+    mode 600, written atomically, at most every OTHER_SAVE_S unless a voice was dropped). It's read on
+    first use: what has gone idle is dropped, and every voice is checked again against the anchors.
+    Nothing is read or written until the print is used, so with `other_print` off the file is ignored.
+    An unreadable file is ignored with one log line and replaced at the next save."""
+
+    def __init__(self, clock=time.time, path=None, log=print):
         self.clock = clock
+        self.path = Path(path) if path is not None else None
+        self.log = log
         self.lock = threading.Lock()
-        self.voices = []                # {"sum", "weight", "at": decayed to, "fed": last fed}
+        self.voices = []                # {"sum", "weight", "created", "renewed", "fed"}, wall-clock times
         self.anchors = []               # (time, mean vector, voiceprint score)
+        self.loaded = self.path is None
+        self.saved_at = None
 
-    def _decay(self, half_life):
+    def _expire(self, idle_s):
+        if not self.loaded:
+            self._load(idle_s)
         now = self.clock()
-        for voice in self.voices:
-            factor = 0.5 ** (max(0.0, now - voice["at"]) / half_life)
-            voice["sum"], voice["weight"], voice["at"] = voice["sum"] * factor, voice["weight"] * factor, now
-        self.voices = [voice for voice in self.voices if voice["weight"] >= OTHER_DROP_WEIGHT]
-        self.anchors = [anchor for anchor in self.anchors if now - anchor[0] <= ANCHOR_KEEP_S][-ANCHORS:]
+        self.voices = [voice for voice in self.voices if now - voice["renewed"] <= idle_s]
+        self.anchors = [anchor for anchor in self.anchors if now - anchor[0] <= idle_s][-ANCHORS:]
         return now
 
-    def units(self, half_life):
+    def units(self, idle_s=OTHER_IDLE_H * 3600.0):
         """The active voices' unit vectors as rows, or None when there are none."""
         with self.lock:
-            self._decay(half_life)
+            self._expire(idle_s)
             active = [_unit(voice["sum"]) for voice in self.voices if voice["weight"] >= OTHER_ACTIVE_WEIGHT]
         return np.vstack(active) if active else None
 
-    def summary(self, half_life):
-        """[[weight in windows, seconds since last fed]] per voice, for the logs."""
+    def summary(self, idle_s=OTHER_IDLE_H * 3600.0):
+        """[[weight in windows, seconds since renewed]] per voice, for the logs."""
         with self.lock:
-            now = self._decay(half_life)
-            return [[round(voice["weight"], 1), round(now - voice["fed"])] for voice in self.voices]
+            now = self._expire(idle_s)
+            return [[round(voice["weight"], 1), round(now - voice["renewed"])] for voice in self.voices]
 
-    def feed(self, feeds, anchors, half_life, margin):
-        """Add anchors [(mean vector, score)] then feeds [(summed vector, windows)]. (fed, refused) in windows."""
+    def feed(self, feeds, anchors, margin=OTHER_MARGIN, idle_s=OTHER_IDLE_H * 3600.0):
+        """Add anchors [(mean vector, score)] then feeds [(summed vector, windows)], both from
+        print_feed. (fed, refused) in windows."""
         with self.lock:
-            now = self._decay(half_life)
+            now = self._expire(idle_s)
+            guard = max(margin, ANCHOR_MARGIN)
+            dropped = 0
             for mean, score in anchors:
-                self.anchors.append((now, np.asarray(mean, dtype=np.float64), float(score)))
+                anchor = (now, np.asarray(mean, dtype=np.float64), float(score))
+                self.anchors.append(anchor)
+                kept = [voice for voice in self.voices if not self._too_close([voice], guard, [anchor])]
+                dropped += len(self.voices) - len(kept)
+                self.voices = kept
             self.anchors = self.anchors[-ANCHORS:]
+            if dropped:
+                self.log("other print: dropped %d voice%s too close to the user's voice"
+                         % (dropped, "" if dropped == 1 else "s"))
             fed = refused = 0
             for total, count in feeds:
                 if count <= 0:
                     continue
                 trial = self._joined([dict(voice) for voice in self.voices],
                                      np.asarray(total, dtype=np.float64), float(count), now)
-                if self._too_close(trial, max(margin, ANCHOR_MARGIN)):
+                if self._too_close(trial, guard):
                     refused += count
                     continue
                 self.voices = trial
                 fed += count
+            if fed or anchors or dropped:
+                self._save(now, force=bool(dropped))
             return fed, refused
 
     @staticmethod
@@ -883,9 +913,11 @@ class OtherPrint:
                 best, alike = voice, similarity
         if best is None:
             if len(voices) >= OTHER_PROTOTYPES:
-                voices.remove(min(voices, key=lambda voice: voice["weight"]))
-            best = {"sum": np.zeros_like(total), "weight": 0.0, "at": now}
+                voices.remove(min(voices, key=lambda voice: voice["renewed"]))
+            best = {"sum": np.zeros_like(total), "weight": 0.0, "created": now, "renewed": now}
             voices.append(best)
+        elif alike >= OTHER_RENEW:
+            best["renewed"] = now       # a confident match: the voice is still around
         best["sum"] = best["sum"] + total       # a new array: the trial never touches the kept voices
         best["weight"] += count
         best["fed"] = now
@@ -894,12 +926,106 @@ class OtherPrint:
             best["sum"], best["weight"] = best["sum"] * scale, OTHER_MAX_WEIGHT
         return voices
 
-    def _too_close(self, voices, margin):
+    def _too_close(self, voices, margin, anchors=None):
         """Whether any anchor would come within margin of these voices (all of them, active or not)."""
-        if not self.anchors or not voices:
+        anchors = self.anchors if anchors is None else anchors
+        if not anchors or not voices:
             return False
         units = np.vstack([_unit(voice["sum"]) for voice in voices])
-        return any(score - float(np.max(units @ mean)) < margin for _, mean, score in self.anchors)
+        return any(score - float(np.max(units @ mean)) < margin for _, mean, score in anchors)
+
+    def _save(self, now, force=False):
+        """Write voices and anchors, at most every OTHER_SAVE_S unless forced. Atomic: a mode 600 temp
+        file in the same folder, then a rename. Nothing left: the file is removed."""
+        if self.path is None or (not force and self.saved_at is not None and now - self.saved_at < OTHER_SAVE_S):
+            return
+        self.saved_at = now
+        try:
+            if not self.voices and not self.anchors:
+                self._remove()
+                return
+
+            def numbers(vector):
+                return [round(float(value), 6) for value in vector]
+
+            body = {"model": MODEL_NAME, "saved": now,
+                    "voices": [{"sum": numbers(voice["sum"]), "weight": round(voice["weight"], 4),
+                                "created": voice["created"], "renewed": voice["renewed"], "fed": voice["fed"]}
+                               for voice in self.voices],
+                    "anchors": [{"at": at, "mean": numbers(mean), "score": round(score, 4)}
+                                for at, mean, score in self.anchors]}
+            self.path.parent.mkdir(exist_ok=True)
+            temp = self.path.with_name(".%s.%d.tmp" % (self.path.name, os.getpid()))
+            descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(descriptor, "w") as handle:
+                    handle.write(json.dumps(body))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(temp, 0o600)
+                os.replace(temp, self.path)
+            finally:
+                if temp.exists():
+                    temp.unlink()
+        except Exception as e:  # noqa: BLE001  (never take the ear down: the print stays in memory)
+            self.log("other print: couldn't save %s: %s" % (self.path.name, e))
+
+    def _remove(self):
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _load(self, idle_s):
+        """Read the saved voices and anchors once. What has gone idle is dropped, and a voice that is
+        too close to a saved anchor too. Nothing left: start empty and remove the file. Unreadable:
+        start empty with one log line (the file is replaced at the next save)."""
+        self.loaded = True
+        try:
+            if not self.path.exists():
+                return
+            body = json.loads(self.path.read_text())
+            if not isinstance(body, dict) or body.get("model") != MODEL_NAME:
+                raise ValueError("not a %s print" % MODEL_NAME)
+
+            def vector(values):
+                out = np.asarray(values, dtype=np.float64)
+                if out.shape != (256,) or not np.all(np.isfinite(out)):
+                    raise ValueError("a bad vector")
+                return out
+
+            voices = []
+            for item in body["voices"][:OTHER_PROTOTYPES]:
+                weight = float(item["weight"])
+                if not math.isfinite(weight) or weight <= 0:
+                    raise ValueError("a bad weight")
+                voices.append({"sum": vector(item["sum"]), "weight": weight, "created": float(item["created"]),
+                               "renewed": float(item["renewed"]), "fed": float(item["fed"])})
+            anchors = [(float(item["at"]), vector(item["mean"]), float(item["score"]))
+                       for item in body.get("anchors", [])[-ANCHORS:]]
+        except Exception as e:  # noqa: BLE001  (never take the ear down)
+            self.log("other print: ignored an unreadable %s, starting empty (%s)"
+                     % (self.path.name, str(e) or type(e).__name__))
+            return
+        now = self.clock()
+        self.anchors = [anchor for anchor in anchors if now - anchor[0] <= idle_s]
+        fresh = [voice for voice in voices if now - voice["renewed"] <= idle_s]
+        self.voices = [voice for voice in fresh if not self._too_close([voice], ANCHOR_MARGIN)]
+        if len(self.voices) < len(fresh):
+            self.log("other print: dropped %d saved voice%s too close to the user's voice"
+                     % (len(fresh) - len(self.voices), "" if len(fresh) - len(self.voices) == 1 else "s"))
+        if not self.voices and not self.anchors:
+            self._remove()
+            if voices:
+                self.log("other print: the saved voices had gone idle, starting empty")
+            return
+        if len(self.voices) < len(voices):
+            self._save(now, force=True)
+        if self.voices:
+            self.log("other print: loaded %d voice%s (%s windows), saved %.0f min ago"
+                     % (len(self.voices), "" if len(self.voices) == 1 else "s",
+                        " + ".join("%.0f" % voice["weight"] for voice in self.voices),
+                        max(0.0, now - float(body.get("saved", now))) / 60))
 
 
 def print_feed(scores, vectors, found, feed_max=OTHER_FEED_MAX):

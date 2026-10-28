@@ -32,8 +32,8 @@ With the gate on, a segment is also scored in windows (speaker_log.TurnWindows):
 the user with a TV is split and only the user's stretches are transcribed, and a run of other voices
 counts as a pause for turn end, so a TV that never goes quiet can't hold a turn open. The windows are
 also clustered into speakers, so a TV voice whose single windows score like the user is still cut.
-The voices cut that way also build a running "other voices" print (speaker_log.OtherPrint, memory
-only), and a cluster that isn't clearly closer to the voiceprint than to it is cut too, as is a
+The voices cut that way also build a running "other voices" print (speaker_log.OtherPrint, kept for
+days in ~/.larmor/other-print.json, mode 600), and a cluster that isn't clearly closer to the voiceprint than to it is cut too, as is a
 barge-in that sounds like it (`other_print`: "shadow" by default only logs what it would cut).
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):

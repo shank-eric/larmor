@@ -26,7 +26,8 @@ audio is cached in ~/.larmor/spoken/ and its status appended to spoken.jsonl. Se
 Speaker log (speaker_log.py): each Mac-mic turn is also embedded in the background and
 logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only unless the gate is on: no turn is
 dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off. LARMOR_SPEAKER_GATE=on|away (or
-~/.larmor/speaker-gate.json) makes the speaker gate drop Mac-mic turns that aren't the user's voice.
+~/.larmor/speaker-gate.json) makes the speaker gate drop Mac-mic turns that aren't the user's voice,
+and makes barge-in check the voice against the voiceprint before pausing a reply (see Barge).
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
@@ -110,6 +111,9 @@ MAX_PAUSE_S = 2.5
 # keeps talking (COMMIT_S) or their words turn out to be a real interruption. A
 # backchannel or no words at all resumes the sentence from just before the pause.
 # No matching against our own words: echo is the echo canceller's job.
+# Both stages count only voice heard while a reply is audible (Mouth.sounding), so speech
+# already going when a reply starts (a TV, say) can't stop it before its first word. With
+# the speaker gate on, stage 1 also waits for a speaker check (see Barge).
 BARGE_IN_S = float(os.getenv("LARMOR_BARGE_IN_S", "0.25"))  # user speech while we talk -> pause
 COMMIT_S = float(os.getenv("LARMOR_BARGE_COMMIT_S", "0.9"))  # this much voice -> stop for good
 PROBE_AFTER_S = 0.30              # a paused blip that's gone quiet this long gets transcribed
@@ -600,6 +604,13 @@ class Mouth:
         return (self.paused or self.playing or time.time() < self.play_until or self.rewind_s > 0
                 or not self.lines.empty() or not self.rendered.empty())
 
+    @property
+    def sounding(self) -> bool:
+        """A reply's audio is reaching the speaker now, or is paused mid-reply. False while a
+        queued reply is still waiting for its first audio, and in a gap between sentences.
+        Barge-in counts their voice only while this is true."""
+        return self.paused or time.time() < self.play_until
+
     def pause(self):
         """Silence now, keep our place. The ring held up to LEAD_S of unplayed audio;
         the play loop replays that much plus REWIND_S when it resumes."""
@@ -880,6 +891,69 @@ class Mouth:
                 self._nudge()                             # a resume raced our exit
 
 
+class Barge:
+    """Stage 1 of barge-in for one VAD segment: when their voice should pause the reply.
+
+    count() adds a frame's voice only while a reply is audible (Mouth.sounding) and starts over
+    when the agent goes quiet, so voice from before a reply began never counts. Without the
+    speaker gate, BARGE_IN_S of it pauses, as before. With the gate, BARGE_SCORE_S of it is
+    scored against the voiceprint on another thread (start_check) while the reply plays on:
+    "pass" pauses and counts toward the commit from that window's start, "ignore" keeps
+    talking and starts a fresh window, "fail_open" pauses as if there were no gate."""
+
+    def __init__(self, start_check=None):
+        self.start_check = start_check  # (audio, voice_s) -> a check with poll(), or None for no gate
+        self.reset()
+
+    def reset(self):
+        self.voice_s = 0.0              # their voice while a reply was audible: what commits
+        self.win_from = None            # index into the segment's frames where the window starts
+        self.win_s = 0.0                # voice in the window being scored
+        self.check = None
+        self.gated = None               # is the speaker gate on? read once per segment
+
+    def count(self, frame_index, voiced, sounding, speaking, held):
+        if not speaking and not held:   # the agent is quiet: nothing carries into the next reply
+            if self.voice_s or self.check is not None or self.win_from is not None:
+                gated = self.gated
+                self.reset()
+                self.gated = gated
+            return
+        if sounding and voiced:
+            self.voice_s += FRAME / SR
+            if self.win_from is None:
+                self.win_from = frame_index
+            self.win_s += FRAME / SR
+
+    def step(self, speech, can_barge, gate_on):
+        """The reason to pause now, or None. `can_barge`: a reply plays on the Mac, nothing is
+        committed or paused yet. `gate_on()` is asked once per segment."""
+        if self.check is not None:
+            verdict = self.check.poll()
+            if verdict is None:
+                return None
+            self.check = None
+            if not can_barge:
+                return None             # the reply ended or was stopped meanwhile
+            if verdict == "ignore":
+                self.win_from, self.win_s = None, 0.0
+                log("barge-in: kept talking (not the user's voice)")
+                return None
+            if verdict == "pass":
+                self.voice_s = self.win_s
+                return "their voice"
+            return "speaker check failed open"
+        if not can_barge or self.voice_s < BARGE_IN_S:
+            return None
+        if self.gated is None:
+            self.gated = self.start_check is not None and gate_on()
+        if not self.gated:
+            return "voice"
+        if self.win_from is not None and self.win_s >= speaker_log.BARGE_SCORE_S:
+            self.check = self.start_check(np.concatenate(speech[self.win_from:]), self.win_s)
+        return None
+
+
 def phone_speech(pcm: bytes, vad) -> tuple:
     """Gate one phone press with the VAD. Returns (audio, speech_s): the float32 audio
     trimmed to the speech (with the usual pre-roll and a short tail) and the seconds of
@@ -1122,6 +1196,9 @@ def main():
     def gate_active():
         return speaker is not None and speaker.gate_applies(router.away()["on"])
 
+    barge = Barge(None if speaker is None else
+                  (lambda audio_, voice_s: speaker.barge_check(audio_, voice_s, time.time())))
+
     def gate_passes(text, audio_, wall_end):
         """The speaker gate (LARMOR_SPEAKER_GATE): False when this turn is not the user's voice."""
         if not text or not gate_active():
@@ -1177,6 +1254,7 @@ def main():
                 in_speech, speech, pre, buf = False, [], [], np.zeros(0, dtype=np.float32)
                 held = barged = False
                 cand = probe = None
+                barge.reset()
                 vad.reset()
             for chunk in audio.frames():
                 if time.time() - last_check > 2:
@@ -1201,6 +1279,7 @@ def main():
                             in_speech, speech, pre = True, list(pre), []
                             silent_s, Larmor_s, next_check, barged = 0.0, 0.0, CHECK_AFTER_S, False
                             probe = None
+                            barge.reset()
                         continue
                     speech.append(fr)
                     if p >= END_P:
@@ -1208,16 +1287,20 @@ def main():
                         silent_s, next_check = 0.0, CHECK_AFTER_S
                     else:
                         silent_s += fs
-                    # barge-in, stage 1: their voice while we talk -> pause at once.
+                    # barge-in, stage 1: their voice while a reply is audible -> pause (Barge).
                     # Not while the reply plays on the phone: VPIO can't cancel that echo.
-                    if (not barged and not held and Larmor_s >= BARGE_IN_S and mouth.speaking
-                            and mouth.cur_sink is audio and router.mic_barge_in_ok()):
+                    barge.count(len(speech) - 1, p >= END_P, mouth.sounding, mouth.speaking, held)
+                    can_barge = ((barge.voice_s >= BARGE_IN_S or barge.check is not None)
+                                 and not barged and not held and mouth.speaking
+                                 and mouth.cur_sink is audio and router.mic_barge_in_ok())
+                    why = barge.step(speech, can_barge, gate_active)
+                    if why:
                         held = True
                         mouth.pause()
-                        log("barge-in: paused")
+                        log(f"barge-in: paused ({why})")
                     # stage 2: still going -> it's a real interruption.
-                    if held and Larmor_s >= COMMIT_S:
-                        commit(f"{Larmor_s:.1f}s of speech")
+                    if held and barge.voice_s >= COMMIT_S:
+                        commit(f"{barge.voice_s:.1f}s of speech")
                         probe = None
                     # or they stopped short: was that a word that matters?
                     if held and probe is None and silent_s >= PROBE_AFTER_S:

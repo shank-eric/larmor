@@ -9,14 +9,22 @@ weights) in a background thread, and one line goes to ~/.larmor/speaker.jsonl:
 
 Shadow mode: when ~/.larmor/voiceprint-trial.json exists (made by speaker_report.py), each line
 also gets its cosine `score` against it, the voiceprint's `threshold` and `would_pass` (turns
-under SHADOW_MIN_SPEECH_S always pass). It's only logged. Once a day, on the first logged turn
+under the short minimum, `min_s`, always pass). It's only logged. Once a day, on the first logged turn
 of the day, speaker_report.write_readiness rewrites ~/.larmor/speaker-readiness.md.
 
 Gate (off unless asked): LARMOR_SPEAKER_GATE=on|away, or {"mode": "on"} in ~/.larmor/speaker-gate.json
 (optional "threshold", also LARMOR_SPEAKER_THRESHOLD), makes the ear call SpeakerLog.gate for each Mac-mic
-turn before emitting it: the turn is embedded at once, and one of 1.5 s or more scoring under the
-threshold is dropped. Every decision is logged to speaker.jsonl (`gate`: pass, short or drop; a drop also
-keeps its text) and to the ear log. Any failure lets the turn through. "away" gates only while Away mode is on.
+turn before emitting it: the turn is embedded at once, and one with at least `min_s` of speech (file only,
+default 0.75 s) scoring under the threshold is dropped. Every decision is logged to speaker.jsonl (`gate`:
+pass, short or drop; a drop also keeps its text) and to the ear log. Any failure lets the turn through.
+"away" gates only while Away mode is on.
+
+Barge-in check (same modes): before the ear pauses a reply for voice it hears, SpeakerLog.barge_check
+scores the first BARGE_SCORE_S of that voice against the voiceprint, off the audio thread, while the
+reply keeps playing. Under `barge_threshold` (file only, default 0.20) the reply carries on. An error, no
+voiceprint or no answer within BARGE_TIMEOUT_S fails open: the reply pauses as it would without the gate.
+Each decision is an ear-log "barge gate" line and a speaker.jsonl line with "kind": "barge" (`barge`:
+pass, ignore or fail_open, with its score, latency and embedding). speaker_report skips those lines.
 Without it, nothing is dropped or changed: turns reach the agent exactly as before. No audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -47,10 +55,14 @@ MIN_SECONDS = 0.5                 # shorter than this after trimming: not worth 
 QUEUE_SIZE = 8                    # turns waiting to be embedded; more than that are skipped
 VOICEPRINT_NAME = "voiceprint-trial.json"
 READINESS_NAME = "speaker-readiness.md"
-SHADOW_MIN_SPEECH_S = 1.5         # shorter turns would always pass (the plan never drops them)
+SHADOW_MIN_SPEECH_S = 0.75        # shorter turns always pass (`min_s` in speaker-gate.json)
 GATE_FILE = "speaker-gate.json"
 GATE_MODES = ("off", "away", "on")
 GATE_TIMEOUT_S = 2.0              # a turn whose embedding takes longer than this passes
+BARGE_THRESHOLD = 0.20            # barge-in voice scoring under this doesn't pause the reply
+BARGE_SCORE_S = 0.5               # seconds of barge-in voice the check scores
+BARGE_MIN_AUDIO_S = 0.3           # less audio than this after trimming: fail open
+BARGE_TIMEOUT_S = 0.5             # no answer by then: fail open
 
 FRAME_LENGTH = 400                # 25 ms at 16 kHz
 FRAME_SHIFT = 160                 # 10 ms
@@ -172,33 +184,44 @@ class SpeakerLog:
         line.update(self.shadow(vector, speech_s))
         return line
 
-    def gate_settings(self):
-        """(mode, threshold override or None). The environment wins over speaker-gate.json, which
-        is reread on every call, so the gate can be switched without restarting the ear."""
+    def gate_config(self) -> dict:
+        """{mode, threshold (override or None), barge_threshold, min_s}. The environment wins over
+        speaker-gate.json for mode and threshold. The file is reread on every call, so the gate can
+        be switched without restarting the ear. Bad values fall back to the defaults."""
+        try:
+            body = json.loads((self.home / GATE_FILE).read_text())
+            if not isinstance(body, dict):
+                body = {}
+        except (OSError, ValueError):
+            body = {}
         mode = os.getenv("LARMOR_SPEAKER_GATE")
         threshold = os.getenv("LARMOR_SPEAKER_THRESHOLD")
-        if mode is None or threshold is None:
+        mode = body.get("mode") if mode is None else mode
+        threshold = body.get("threshold") if threshold is None else threshold
+        mode = (mode if isinstance(mode, str) else "off").strip().lower()
+
+        def number(value, default):
             try:
-                body = json.loads((self.home / GATE_FILE).read_text())
-                if mode is None:
-                    mode = body.get("mode")
-                if threshold is None:
-                    threshold = body.get("threshold")
-            except (OSError, ValueError, AttributeError):
-                pass
-        mode = (mode or "off").strip().lower()
-        try:
-            threshold = None if threshold in (None, "") else float(threshold)
-        except (TypeError, ValueError):
-            threshold = None
-        return (mode if mode in GATE_MODES else "off"), threshold
+                return default if value in (None, "") else float(value)
+            except (TypeError, ValueError):
+                return default
+
+        min_s = number(body.get("min_s"), SHADOW_MIN_SPEECH_S)
+        return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
+                "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
+                "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S}
+
+    def gate_settings(self):
+        """(mode, threshold override or None)."""
+        config = self.gate_config()
+        return config["mode"], config["threshold"]
 
     def gate_applies(self, away_on: bool) -> bool:
         mode, _ = self.gate_settings()
         return mode == "on" or (mode == "away" and bool(away_on))
 
     def gate(self, audio: np.ndarray, wall_clock: float, text: str = "") -> bool:
-        """Embed this Mac-mic turn now and log the decision. False means drop it: it had 1.5 s
+        """Embed this Mac-mic turn now and log the decision. False means drop it: it had `min_s`
         or more of speech and scored under the threshold. Anything that goes wrong is True."""
         mode, _ = self.gate_settings()
         result = {}
@@ -225,7 +248,7 @@ class SpeakerLog:
             self._finish(line, mode)
             return True
         drop = not line["would_pass"]
-        line["gate"] = "drop" if drop else ("short" if line["speech_s"] < SHADOW_MIN_SPEECH_S else "pass")
+        line["gate"] = "drop" if drop else ("short" if line["speech_s"] < line["min_s"] else "pass")
         if drop:
             line["text"] = text
         self.log("speaker gate: %s %.1f s score %.2f threshold %.2f%s"
@@ -268,12 +291,16 @@ class SpeakerLog:
         if voiceprint is None:
             return {}
         centroid, threshold = voiceprint
-        override = self.gate_settings()[1]
-        if override is not None:
-            threshold = override
+        config = self.gate_config()
+        if config["threshold"] is not None:
+            threshold = config["threshold"]
         score = float(np.dot(vector, centroid))
-        return {"score": round(score, 4), "threshold": threshold,
-                "would_pass": bool(speech_s < SHADOW_MIN_SPEECH_S or score >= threshold)}
+        return {"score": round(score, 4), "threshold": threshold, "min_s": config["min_s"],
+                "would_pass": bool(speech_s < config["min_s"] or score >= threshold)}
+
+    def barge_check(self, audio: np.ndarray, voice_s: float, wall_clock: float) -> "BargeCheck":
+        """Start scoring this barge-in voice on its own thread. The ear polls the result."""
+        return BargeCheck(self, audio, voice_s, wall_clock)
 
     def _daily_readiness(self) -> None:
         """Rewrite speaker-readiness.md on the first logged turn of a new day."""
@@ -298,6 +325,73 @@ class SpeakerLog:
         descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(descriptor, "a") as handle:
             handle.write(json.dumps(line) + "\n")
+
+
+class BargeCheck:
+    """One barge-in speaker check. poll() is None while the embedding runs, then "pass",
+    "ignore" (under barge_threshold) or "fail_open" (an error, no voiceprint, too little audio,
+    or no answer within BARGE_TIMEOUT_S). The decision is logged once, whichever comes first."""
+
+    def __init__(self, speaker: SpeakerLog, audio: np.ndarray, voice_s: float, wall_clock: float):
+        self.speaker = speaker
+        self.voice_s = voice_s
+        self.wall_clock = wall_clock
+        self.started = time.perf_counter()
+        self.deadline = self.started + BARGE_TIMEOUT_S
+        self.lock = threading.Lock()
+        self.verdict = None
+        self.line = None
+        threading.Thread(target=self._run, args=(audio,), daemon=True).start()
+
+    def poll(self):
+        if self.verdict is None and time.perf_counter() >= self.deadline:
+            self._decide("fail_open", {}, "no answer in %.1f s" % BARGE_TIMEOUT_S)
+        return self.verdict
+
+    def _run(self, audio):
+        fields, why = {}, ""
+        try:
+            config = self.speaker.gate_config()
+            speech = trim_quiet(audio)
+            fields = {"speech_s": round(len(speech) / SAMPLE_RATE, 2), "gate_mode": config["mode"],
+                      "barge_threshold": config["barge_threshold"]}
+            if len(speech) < BARGE_MIN_AUDIO_S * SAMPLE_RATE:
+                verdict, why = "fail_open", "too little audio"
+            else:
+                voiceprint = self.speaker._load_voiceprint()
+                embedded = time.perf_counter()
+                vector = self.speaker.embedder(speech)
+                fields["embed_ms"] = round((time.perf_counter() - embedded) * 1000, 1)
+                fields["emb"] = [round(float(value), 5) for value in vector]
+                if voiceprint is None:
+                    verdict, why = "fail_open", "no voiceprint"
+                else:
+                    fields["score"] = round(float(np.dot(vector, voiceprint[0])), 4)
+                    verdict = "pass" if fields["score"] >= config["barge_threshold"] else "ignore"
+        except Exception as e:  # noqa: BLE001  (never take the ear down)
+            verdict, why = "fail_open", str(e) or type(e).__name__
+        self._decide(verdict, fields, why)
+
+    def _decide(self, verdict, fields, why):
+        with self.lock:
+            if self.verdict is not None:
+                return                  # the deadline already decided; drop the late answer
+            latency_ms = round((time.perf_counter() - self.started) * 1000, 1)
+            self.line = {"kind": "barge", "wall_clock": self.wall_clock, "model": MODEL_NAME,
+                         "voice_s": round(self.voice_s, 2), "barge": verdict, "latency_ms": latency_ms}
+            self.line.update(fields)
+            if why:
+                self.line["why"] = why
+            self.verdict = verdict
+        score = self.line.get("score")
+        self.speaker.log("barge gate: %s %.2f s voice%s threshold %.2f, %.0f ms%s"
+                         % (verdict, self.voice_s, "" if score is None else " score %.2f" % score,
+                            self.line.get("barge_threshold", BARGE_THRESHOLD), latency_ms,
+                            " (%s)" % why if why else ""))
+        try:
+            self.speaker._append(self.line)
+        except Exception as e:  # noqa: BLE001
+            self.speaker.log("barge gate: log write failed:", e)
 
 
 def start(base=None, log=print):

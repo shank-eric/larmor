@@ -181,7 +181,8 @@ class ShadowTests(unittest.TestCase):
     def test_below_the_threshold_would_fail_but_short_turns_always_pass(self):
         self.write_voiceprint(voice_like(3.0), 1.5)               # nothing can reach it
         self.assertFalse(self.speaker.line(voice_like(2.0), 1.0)["would_pass"])
-        self.assertTrue(self.speaker.line(voice_like(1.0), 1.0)["would_pass"])
+        self.assertFalse(self.speaker.line(voice_like(1.0), 1.0)["would_pass"])   # over min_s 0.75
+        self.assertTrue(self.speaker.line(voice_like(0.6), 1.0)["would_pass"])
 
     def test_the_voiceprint_is_reread_when_it_changes_and_a_wrong_model_is_ignored(self):
         self.write_voiceprint(voice_like(3.0), 0.5)
@@ -241,7 +242,7 @@ class ShadowTests(unittest.TestCase):
         self.write_voiceprint(voice_like(3.0), 0.5)
         self.assertTrue(self.speaker.gate(voice_like(3.0), 2.0, "me"))
         self.write_voiceprint(voice_like(3.0), 1.5)
-        self.assertTrue(self.speaker.gate(voice_like(1.0), 3.0, "yeah"))
+        self.assertTrue(self.speaker.gate(voice_like(0.6), 3.0, "yeah"))
         self.assertEqual([line["gate"] for line in self.gate_lines()], ["pass", "pass", "short"])
         self.assertNotIn("text", self.gate_lines()[1])
 

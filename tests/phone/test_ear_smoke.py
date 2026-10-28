@@ -153,6 +153,30 @@ class FakePhoneSink:
         pass
 
 
+class FakeMouth:
+    """Mouth's surface for main()'s barge-in. The mic fake sets speaking and sounding; pause,
+    resume and stop are recorded with the mic chunk being heard at the time."""
+
+    def __init__(self, sink, base=None):
+        self.cur_sink = sink
+        self.speaking = self.sounding = self.paused = False
+        self.chunk = 0
+        self.events = []
+
+    def pause(self):
+        self.paused = True
+        self.events.append(("pause", self.chunk))
+
+    def resume(self):
+        self.paused = False
+        self.events.append(("resume", self.chunk))
+
+    def stop(self):
+        self.speaking = self.sounding = self.paused = False
+        self.events.append(("stop", self.chunk))
+        return True
+
+
 @unittest.skipIf(ear is None, SKIP)
 class MainRunTests(unittest.TestCase):
     def setUp(self):
@@ -160,7 +184,7 @@ class MainRunTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         names = ("Audio", "Vad", "SmartTurn", "PhoneSink", "transcribe", "ThreadingHTTPServer",
-                 "ENGINE", "OUT", "INFO", "PAUSED", "BASE", "ROUTER")
+                 "ENGINE", "OUT", "INFO", "PAUSED", "BASE", "ROUTER", "Mouth")
         saved = {name: getattr(ear, name) for name in names}
         saved_control = (ear.Control.mouth, ear.Control.audio)
         self.addCleanup(self._restore, saved, saved_control)
@@ -286,6 +310,60 @@ class MainRunTests(unittest.TestCase):
                 self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
                 self.assertEqual(len(lines), 1)
                 self.assertNotIn("gate", lines[0])
+
+    def tv_run(self, gate=None):
+        """main() hearing 1 s of quiet, then 3 s of "TV" voice: a reply is queued as it starts and
+        becomes audible 1.5 s in. Chunks are paced at 20 ms so a speaker check can answer in time.
+        Returns the mouth's events and the chunk at which the reply became audible."""
+        import speaker_log
+        (self.base / speaker_log.VOICEPRINT_NAME).write_text(json.dumps(
+            {"model": speaker_log.MODEL_NAME, "threshold": -2.0, "vector": [1.0] * 256}))
+        if gate is not None:
+            (self.base / speaker_log.GATE_FILE).write_text(json.dumps(gate))
+        ear.Mouth = FakeMouth
+        chunk_s = ear.FRAME * CHUNK_FRAMES / ear.SR
+        audible_at = int(2.5 / chunk_s)
+
+        class TvAudio(FakeMicAudio):
+            def frames(inner):
+                chunk = ear.FRAME * CHUNK_FRAMES
+                quiet = np.zeros(chunk, dtype=np.float32)
+                loud = (0.3 * np.sin(np.arange(chunk) * 2 * np.pi * 220 / ear.SR)).astype(np.float32)
+                schedule = [quiet] * int(1.0 / chunk_s) + [loud] * int(3.0 / chunk_s) + [quiet] * int(3.0 / chunk_s)
+                for index, samples in enumerate(schedule):
+                    mouth = ear.Control.mouth
+                    if mouth is not None and not any(kind == "stop" for kind, _ in mouth.events):
+                        mouth.chunk = index
+                        mouth.speaking = int(1.0 / chunk_s) <= index < int(4.0 / chunk_s) or mouth.paused
+                        mouth.sounding = mouth.paused or (mouth.speaking and index >= audible_at)
+                    time.sleep(0.02)
+                    yield samples
+
+        self.audio = TvAudio()
+        thread, errors = self.start_main()
+        self.finish(thread, errors, timeout=30.0)
+        return ear.Control.mouth.events, audible_at
+
+    def test_voice_before_the_reply_is_audible_does_not_stop_it(self):
+        events, audible_at = self.tv_run()
+        self.assertEqual([kind for kind, _ in events], ["pause", "stop"])
+        (_, paused_at), (_, stopped_at) = events
+        self.assertGreaterEqual(paused_at, audible_at, "paused before the reply made a sound")
+        self.assertGreaterEqual(stopped_at, audible_at + 7, "0.9 s of voice heard over the reply")
+
+    def test_gate_on_keeps_talking_over_a_voice_under_the_barge_threshold(self):
+        events, _ = self.tv_run({"mode": "on", "barge_threshold": 2.0})
+        self.assertEqual(events, [])
+        barges = [line for line in self.speaker_lines() if line.get("kind") == "barge"]
+        self.assertGreaterEqual(len(barges), 1)
+        self.assertEqual({line["barge"] for line in barges}, {"ignore"})
+
+    def test_gate_on_stops_for_a_voice_at_or_above_the_barge_threshold(self):
+        events, audible_at = self.tv_run({"mode": "on", "barge_threshold": -2.0})
+        self.assertEqual([kind for kind, _ in events], ["pause", "stop"])
+        self.assertGreaterEqual(events[0][1], audible_at + 4, "paused only after 0.5 s was scored")
+        barges = [line for line in self.speaker_lines() if line.get("kind") == "barge"]
+        self.assertEqual([line["barge"] for line in barges], ["pass"])
 
     def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
         pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))

@@ -36,7 +36,7 @@ import phone_contracts
 import speaker_log
 
 FIT_MIN_SPEECH_S = 2.0            # turns long enough to trust for the centroid
-GATE_MIN_SPEECH_S = 1.5           # the plan never drops turns shorter than this
+GATE_MIN_SPEECH_S = 1.5           # the threshold is fitted and judged on turns this long
 OUTLIER_SPREADS = 4.0             # robust standard deviations below the median
 THRESHOLD_MARGIN = 0.05
 LENGTH_BUCKETS = [(0.0, 1.5), (1.5, 3.0), (3.0, 6.0), (6.0, float("inf"))]
@@ -63,8 +63,9 @@ def load_turns(home: Path, since: float):
             texts[round(record.get("wall_clock", 0), 3)] = record.get("text", "")
     turns = []
     for record in phone_contracts.read_jsonl(home / speaker_log.LOG_NAME):
-        if record.get("model") != speaker_log.MODEL_NAME or record.get("wall_clock", 0) < since:
-            continue
+        if (record.get("model") != speaker_log.MODEL_NAME or record.get("kind", "turn") != "turn"
+                or record.get("wall_clock", 0) < since):
+            continue                    # another model, a barge-in check, or too old
         record["text"] = texts.get(round(record["wall_clock"], 3)) or record.get("text")
         turns.append(record)
     return turns
@@ -213,9 +214,9 @@ def readiness(turns, scores, threshold, tts):
                  "yes" if worst_rate <= READY_MAX_DAY_BELOW else "no"), "",
              "Proposed threshold %.2f: the 1st percentile of turns of %.1f s or more, minus %.2f."
              % (threshold, GATE_MIN_SPEECH_S, THRESHOLD_MARGIN), "",
-             "Turns with less than %.1f s of speech always pass by design (`would_pass` is true "
-             "whatever their score), since a short clip scores low even for Eric. They don't count "
-             "toward any criterion." % GATE_MIN_SPEECH_S, "",
+             "Shorter turns don't count toward any criterion. The live gate passes turns under its "
+             "`min_s` (%.2f s by default) whatever their score, since a short clip scores low even "
+             "for Eric." % speaker_log.SHADOW_MIN_SPEECH_S, "",
              "## Days covered", "", "| Day | Turns | Of %.1f s or more | Hours | Below threshold |" % GATE_MIN_SPEECH_S,
              "|---|---|---|---|---|"]
     for day in sorted({day_of(turn["wall_clock"]) for turn in turns}):

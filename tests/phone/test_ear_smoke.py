@@ -157,8 +157,9 @@ class FakeMouth:
     """Mouth's surface for main()'s barge-in. The mic fake sets speaking and sounding; pause,
     resume and stop are recorded with the mic chunk being heard at the time."""
 
-    def __init__(self, sink, base=None):
+    def __init__(self, sink, base=None, voice=None):
         self.cur_sink = sink
+        self.holding = False
         self.speaking = self.sounding = self.paused = False
         self.chunk = 0
         self.events = []

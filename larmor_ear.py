@@ -125,6 +125,9 @@ BARGE_IN_S = float(os.getenv("LARMOR_BARGE_IN_S", "0.25"))  # user speech while 
 COMMIT_S = float(os.getenv("LARMOR_BARGE_COMMIT_S", "0.9"))  # this much voice -> stop for good
 PROBE_AFTER_S = 0.30              # a paused blip that's gone quiet this long gets transcribed
 REWIND_S = 0.30                   # resume a little before the pause point
+# A queued line waits to start while the user's Mac-mic segment is open (UserVoice), at most
+# this long, so a TV that never pauses can't hold a line forever. Once per segment.
+HOLD_MAX_S = 8.0
 BACKCHANNEL = {"mm", "mmm", "hmm", "mhm", "mm-hmm", "mmhmm", "uh-huh", "uh", "um", "yeah", "yes",
                "yep", "ok", "okay", "right", "sure", "cool", "nice", "got it", "i see", "sorry",
                "ah", "oh", "huh", "hm", "aha", "great", "alright", "all right"}
@@ -602,13 +605,42 @@ def prune_cache(base=None, keep: int = pc.CACHE_KEEP):
             pass
 
 
+class UserVoice:
+    """Is a Mac-mic VAD segment open? The main loop sets it once per frame, the play loop and
+    GET /state read it. `seg` counts segments. `other`: the segment's speaker windows already say
+    other voices (a run of drop_min_s), so it is the TV and holds nothing. `released`: the
+    segment whose hold is over (the cap passed, or its turn went out), so nothing more waits on it."""
+
+    def __init__(self):
+        self.open = False
+        self.other = False
+        self.seg = 0
+        self.since = 0.0
+        self.released = -1
+
+    def set(self, open_: bool, other: bool = False, now=None):
+        if open_ and not self.open:
+            self.seg += 1
+            self.since = time.time() if now is None else now
+        self.open, self.other = bool(open_), bool(open_ and other)
+
+    def release(self):
+        """The user's turn went out: whatever waited on this segment can start."""
+        self.released = self.seg
+
+    def holds(self) -> bool:
+        return self.open and not self.other and self.released != self.seg
+
+
 class Mouth:
     """Renders sentences with the engine and feeds them to a sink as the audio streams
     in, one sentence ahead, paced to real time so a flush loses almost nothing. Each
     message plays on the sink it was queued with: the Mac's Audio or the PhoneSink."""
 
-    def __init__(self, sink, base=None):
+    def __init__(self, sink, base=None, voice=None):
         self.sink = sink                # the default output: the Mac's Audio
+        self.voice = voice              # UserVoice: hold a message's start while the user talks
+        self.holding = False            # a line is waiting for the user to stop talking
         self.cur_sink = sink            # where the line playing now (or last) went
         self.base = base                # Larmor home for spoken.jsonl and the cache
         self.lines: queue.Queue = queue.Queue()
@@ -633,8 +665,8 @@ class Mouth:
 
     @property
     def speaking(self) -> bool:
-        return (self.paused or self.playing or time.time() < self.play_until or self.rewind_s > 0
-                or not self.lines.empty() or not self.rendered.empty())
+        return (self.paused or self.playing or self.holding or time.time() < self.play_until
+                or self.rewind_s > 0 or not self.lines.empty() or not self.rendered.empty())
 
     @property
     def sounding(self) -> bool:
@@ -868,6 +900,30 @@ class Mouth:
         back, self.hist = self.hist[len(self.hist) - k:], self.hist[:len(self.hist) - k]
         return back
 
+    def _hold_for_user(self, line: Line, sink):
+        """Wait before a message's first sentence while the user is talking into the Mac mic, up
+        to HOLD_MAX_S (then that segment holds no more lines). Not for the phone, for later
+        sentences of a message already playing, or for the resume nudge. A stop ends the wait."""
+        voice = self.voice
+        if (voice is None or sink is not self.sink or line.msg is None or self.stream_msg is line.msg
+                or not voice.holds()):
+            return
+        t0 = time.time()
+        seg, why = voice.seg, "segment closed"
+        self.holding = True
+        try:
+            while line.gen == self.gen and voice.holds():
+                if time.time() - t0 >= HOLD_MAX_S:
+                    voice.released, why = voice.seg, "cap"
+                    break
+                time.sleep(0.02)
+            else:
+                if voice.open and voice.seg == seg:
+                    why = "turn emitted" if voice.released == seg else "other voices"
+        finally:
+            self.holding = False
+        log(f"held a line {time.time() - t0:.1f} s while the user was talking ({why}): {line.text[:40]!r}")
+
     def _play_loop(self):
         while True:
             line = self.rendered.get()
@@ -876,6 +932,9 @@ class Mouth:
                 continue
             sink = line.sink or self.sink
             rate = sink.ref_rate
+            self._hold_for_user(line, sink)
+            if line.gen != self.gen:
+                continue
             self.cur_text, self.cur_sink = line.text, sink
             if line.msg is not None and self.stream_msg is not line.msg:
                 begin = getattr(sink, "begin", None)
@@ -1019,6 +1078,7 @@ def phone_speech(pcm: bytes, vad) -> tuple:
 class Control(BaseHTTPRequestHandler):
     mouth: Mouth = None
     audio: Audio = None
+    voice: UserVoice = None
     vad = None                          # the phone path's own Silero (made on first press)
     vad_lock = threading.Lock()
 
@@ -1047,6 +1107,10 @@ class Control(BaseHTTPRequestHandler):
         if self.path == "/state":
             st = {"speaking": self.mouth.speaking, "queued": self.mouth.lines.qsize(),
                   "paused": paused(), "audio": self.audio.state}
+            v = self.voice
+            if v is not None:
+                st.update(user_speaking=v.open and not v.other, other_voices=v.other,
+                          user_speaking_since=v.since if v.open else None)
             if ROUTER is not None:
                 st.update(route=ROUTER.effective(), away=ROUTER.away_on(),
                           phone=ROUTER.phone_connected())
@@ -1208,8 +1272,9 @@ def main():
     phone.on_activity = router.phone_activity
     if not mac_audio_released(router):
         audio.start()
-    mouth = Mouth(audio, BASE)
-    Control.mouth, Control.audio = mouth, audio
+    voice = UserVoice()
+    mouth = Mouth(audio, BASE, voice)
+    Control.mouth, Control.audio, Control.voice = mouth, audio, voice
     ROUTER = router
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Control)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -1259,6 +1324,7 @@ def main():
             gated = gate_active()
             if gated and not checked and not gate_passes(text, audio_, wall_end):
                 return False
+            voice.release()                          # a reply to this turn must not wait on the segment
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
                   "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2)})
@@ -1350,6 +1416,7 @@ def main():
                 held = barged = False
                 cand = probe = None
                 windows = None
+                voice.set(False)
                 barge.reset()
                 vad.reset()
             for chunk in audio.frames():
@@ -1363,6 +1430,10 @@ def main():
                 buf = np.concatenate([buf, chunk])
                 while len(buf) >= FRAME:
                     fr, buf = buf[:FRAME], buf[FRAME:]
+                    # Queued lines wait while a segment is open, unless its windows already say
+                    # other voices (a run of drop_min_s): the TV doesn't hold a reply.
+                    voice.set(in_speech, in_speech and windows is not None
+                              and windows.other_run_s() >= windows.drop_min_s)
                     p = vad(fr)
                     if not in_speech:
                         pre.append(fr)
@@ -1399,7 +1470,7 @@ def main():
                     # Not while the reply plays on the phone: VPIO can't cancel that echo.
                     barge.count(len(speech) - 1, p >= END_P, mouth.sounding, mouth.speaking, held)
                     can_barge = ((barge.voice_s >= BARGE_IN_S or barge.check is not None)
-                                 and not barged and not held and mouth.speaking
+                                 and not barged and not held and mouth.speaking and not mouth.holding
                                  and mouth.cur_sink is audio and router.mic_barge_in_ok())
                     why = barge.step(speech, can_barge, gate_active)
                     if why:

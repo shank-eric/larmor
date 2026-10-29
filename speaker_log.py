@@ -46,6 +46,14 @@ match). A user cluster under `other_ceiling` (0.55) that doesn't
 beat its print score by `other_margin` (0.05) is cut, as is a short turn's window, or a small
 cluster's, whose print score beats its own by `other_window_margin` (0.05), and a barge-in like it.
 "shadow" only logs what it would cut, true enforces it, false leaves 0a51235's behavior.
+Burst guard (on unless "short_tv_s": 0): a Mac-mic turn with under `short_s` (default 0.75, at most 1.5) of
+speech, scored or not, is dropped when the windows dropped another Mac-mic turn as other voices, or the ear
+ignored other voices, in the previous `short_tv_s` (default 10, at most 30) seconds. A whole-turn gate drop does
+not open the window. A short turn that starts within `short_reply_s` (default 6, at most 15, 0 = no grace) of the
+agent finishing its speech is a reply and always passes (logged as "keep short turn"). A value that is not a positive
+number turns the guard off (logged once): a bad setting keeps turns. The short turns it drops are the tails
+of a TV burst. Longer turns, barge-ins and phone turns are not touched, and a burst-guard drop does not start a window of its own. Each one is an ear-log
+"speaker gate: DROP short turn" line with the seconds since the last cut and what it was.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -89,6 +97,11 @@ WINDOW_HOP_S = 0.75               # windows of twice this, one starting every ho
 WINDOW_MIN_VOICE_S = 0.5          # a window with less voice than this is quiet, not scored
 WINDOW_BACKLOG = 2                # windows waiting to be scored; more than that are skipped (unknown)
 WINDOW_WAIT_S = 0.2               # at turn end, how long to wait for windows still being scored
+SHORT_TV_MAX_S = 30.0             # the burst window is never longer than this, whatever the file says
+SHORT_MAX_S = 1.5                 # nor is `short_s`: the guard only ever holds short fragments
+SHORT_REPLY_S = 6.0               # a short turn starting this soon after the agent stopped talking passes (`short_reply_s`)
+SHORT_REPLY_MAX_S = 15.0
+SHORT_TV_S = 10.0                 # burst guard: a short turn this soon after other voices were cut is dropped (`short_tv_s`, 0 = off)
 DROP_MIN_S = 1.5                  # the shortest run of non-user voice that is cut (`drop_min_s`)
 CUT_PAD_S = 0.25                  # a cut starts and ends this far inside the non-user run...
 CUT_SNAP_S = 0.3                  # ...then moves to the quietest frame within this much
@@ -207,6 +220,8 @@ class SpeakerLog:
         self.windows = queue.Queue()            # (TurnWindows, start, audio), see TurnWindows
         self.after = queue.Queue(maxsize=AFTER_QUEUE)
         self.transcribe = None                  # set by the ear: the background transcriber for cut text
+        self._warned = set()                    # bad settings already logged
+        self.last_other = None                  # (wall time, kind) of the last Mac-mic turn cut or other voices ignored
         # other voices recently cut, saved to other-print.json across restarts (anchors never are)
         self.other_print = OtherPrint(path=self.home / OTHER_PRINT_NAME, log=log)
         threading.Thread(target=self._work, daemon=True).start()
@@ -279,10 +294,16 @@ class SpeakerLog:
         min_s = number(body.get("min_s"), SHADOW_MIN_SPEECH_S)
         drop_min_s = number(body.get("drop_min_s"), DROP_MIN_S)
         link = number(body.get("cluster_link"), CLUSTER_LINK)
+        short_s = self._guard_number(body, "short_s", SHADOW_MIN_SPEECH_S, SHORT_MAX_S)
+        short_tv_s = self._guard_number(body, "short_tv_s", SHORT_TV_S, SHORT_TV_MAX_S)
+        short_reply_s = self._reply_number(body)
         idle_h = number(body.get("other_print_idle_h"), OTHER_IDLE_H)
         return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
+                "short_s": short_s,
+                "short_tv_s": short_tv_s,
+                "short_reply_s": short_reply_s,
                 "windows": flag(body.get("windows"), True),
                 "window_threshold": number(body.get("window_threshold"), None),
                 "drop_min_s": drop_min_s if drop_min_s > 0 else DROP_MIN_S,
@@ -299,6 +320,42 @@ class SpeakerLog:
                 "other_feed_max": number(body.get("other_feed_max"), OTHER_FEED_MAX),
                 "other_print_idle_h": idle_h if idle_h > 0 else OTHER_IDLE_H}
 
+    def _guard_number(self, body: dict, key: str, default: float, ceiling: float) -> float:
+        """A burst guard setting. It only ever drops turns, so a bad value fails toward keeping them: a
+        missing key means the default, but a value that is not a finite number, or is 0 or less, turns the
+        guard off (0.0; logged once), and a big one is cut to `ceiling`."""
+        value = body.get(key)
+        if value in (None, ""):
+            return default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float("nan")
+        if number != number or number <= 0:
+            if (key, repr(value)) not in self._warned:
+                self._warned.add((key, repr(value)))
+                self.log("speaker gate: %s %r is not a positive number, burst guard off" % (key, value))
+            return 0.0
+        return min(number, ceiling)
+
+    def _reply_number(self, body: dict) -> float:
+        """`short_reply_s`, the grace after the agent stops talking. More grace keeps more turns, so a bad
+        value (not a number, nan or negative) means the default, logged once. 0 is a real setting (no grace)
+        and a big one is cut to SHORT_REPLY_MAX_S."""
+        value = body.get("short_reply_s")
+        if value in (None, ""):
+            return SHORT_REPLY_S
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = float("nan")
+        if number != number or number < 0:
+            if ("short_reply_s", repr(value)) not in self._warned:
+                self._warned.add(("short_reply_s", repr(value)))
+                self.log("speaker gate: short_reply_s %r is not a number of seconds, using %g" % (value, SHORT_REPLY_S))
+            return SHORT_REPLY_S
+        return min(number, SHORT_REPLY_MAX_S)
+
     def gate_settings(self):
         """(mode, threshold override or None)."""
         config = self.gate_config()
@@ -307,6 +364,44 @@ class SpeakerLog:
     def gate_applies(self, away_on: bool) -> bool:
         mode, _ = self.gate_settings()
         return mode == "on" or (mode == "away" and bool(away_on))
+
+    def note_other(self, kind: str, now=None) -> None:
+        """The windows dropped a Mac-mic turn as other voices (`kind` "windows drop"), or the ear ignored
+        other voices ("ignored"): starts the burst guard's window. A whole-turn gate drop does not, since a
+        wrong one would then take the user's repeat with it."""
+        self.last_other = (time.time() if now is None else now, kind)
+
+    def burst_drop(self, audio: np.ndarray, wall_clock: float, text: str = "", agent_gap=None) -> bool:
+        """The burst guard. True (and logged) when this Mac-mic turn has under `short_s` of speech and other
+        voices were cut or ignored within the previous `short_tv_s` seconds. `agent_gap`: seconds from the
+        agent's speech ending to this turn's start (negative while it was still talking, None if unknown): a
+        gap within `short_reply_s` is a reply to the agent, which passes (logged). Never raises: any failure
+        keeps the turn."""
+        try:
+            last = self.last_other
+            if last is None:
+                return False
+            config = self.gate_config()
+            if config["short_tv_s"] <= 0 or config["short_s"] <= 0:
+                return False
+            speech_s = len(trim_quiet(audio)) / SAMPLE_RATE
+            if speech_s >= config["short_s"]:
+                return False
+            since = max(0.0, wall_clock - last[0])
+            if since > config["short_tv_s"]:
+                return False
+            if agent_gap is not None and agent_gap <= config["short_reply_s"]:
+                self.log("speaker gate: keep short turn %.1f s, %.1f s after the agent spoke (reply grace %g s), "
+                         "%.1f s after other voices (%s)%s"
+                         % (speech_s, max(0.0, agent_gap), config["short_reply_s"], since, last[1],
+                            " " + repr(text[:80]) if text else ""))
+                return False
+            self.log("speaker gate: DROP short turn %.1f s, %.1f s after other voices (%s), burst guard %g s%s"
+                     % (speech_s, since, last[1], config["short_tv_s"], " " + repr(text[:80]) if text else ""))
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.log("speaker gate: burst guard failed, keeping the turn:", e)
+            return False
 
     def gate(self, audio: np.ndarray, wall_clock: float, text: str = "") -> bool:
         """Embed this Mac-mic turn now and log the decision. False means drop it: it had `min_s`

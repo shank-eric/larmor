@@ -545,6 +545,15 @@ class Router:
                 log("route write failed:", e)
 
 
+def turn_start(wall_end: float, n_samples: int, t_speech: float) -> float:
+    """When a Mac-mic turn's speech began, for the burst guard's reply grace. `wall_end` is stamped after
+    the speech check and transcript, and the audio may have had trailing TV cut, so wall_end minus its
+    length reads late. `t_speech`, the segment's start, can only read early, so the earlier of the two
+    is used: a wrong start errs toward keeping the reply."""
+    start = wall_end - n_samples / SR
+    return min(start, t_speech) if t_speech > 0 else start
+
+
 def is_backchannel(text: str) -> bool:
     t = re.sub(r"[^a-z' -]", "", text.lower()).strip()
     return not t or t in BACKCHANNEL or all(w in BACKCHANNEL for w in t.split())
@@ -1322,6 +1331,10 @@ def main():
                 log(f"Mac-mic turn dropped, the phone was active: {text[:60]!r}")
                 return False
             gated = gate_active()
+            if gated and not interrupted and speaker.burst_drop(
+                    audio_, wall_end, text, turn_start(wall_end, len(audio_), t_speech) - mouth.play_until):
+                log(f"Mac-mic turn dropped, burst guard: {text[:60]!r}")
+                return False
             if gated and not checked and not gate_passes(text, audio_, wall_end):
                 return False
             voice.release()                          # a reply to this turn must not wait on the segment
@@ -1366,6 +1379,8 @@ def main():
         if res.get("emit"):
             emitted = emit_turn(res["text"], res["audio"], res["wall"], interrupted, checked=True)
         else:
+            if (res["job"].get("plan") or {}).get("outcome") != "pass":
+                speaker.note_other("windows drop", res.get("wall"))
             log("Mac-mic turn dropped, not the user's voice (speaker windows%s)"
                 % (", clusters " + res["clusters"] if res.get("clusters") else ""))
         speaker.after_turn(res["job"], emitted)
@@ -1538,6 +1553,7 @@ def main():
                                 # the cut text, and the other print learns these voices
                                 speaker.ignored(np.concatenate(speech[:n_drop]), FRAME, windows.config,
                                                 windows.forgotten(n_drop), windows.threshold)
+                            speaker.note_other("ignored")
                             if ignored_s == 0.0:
                                 log("speaker windows: ignoring other voices")
                             ignored_s += n_drop * fs

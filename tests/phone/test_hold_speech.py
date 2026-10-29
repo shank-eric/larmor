@@ -232,6 +232,12 @@ class FakeSpeaker:
     def gate(self, audio, wall, text=""):
         return True
 
+    def burst_drop(self, audio, wall, text="", agent_gap=None):
+        return False
+
+    def note_other(self, kind, now=None):
+        pass
+
     def barge_check(self, audio, voice_s, now):
         return None
 

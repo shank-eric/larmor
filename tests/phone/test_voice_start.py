@@ -96,18 +96,101 @@ class RowsTests(unittest.TestCase):
         self.assertEqual(out[0]["title"], vs.NONE_IDLE)
 
 
+class ResumeTests(unittest.TestCase):
+    OFF = {"on": False, "session_id": None}
+    S = [{"id": "a", "name": "alpha", "status": "idle"}, {"id": "b", "name": "beta", "status": "busy"},
+         {"id": "c", "name": "gamma", "status": "idle"}]
+
+    def row(self, last="c", voice=None, ready=True, it2="it2", sessions=None):
+        return vs.resume_row(self.S if sessions is None else sessions,
+                             {"session_id": last} if last else None, voice or self.OFF, ready, it2)
+
+    def test_idle_last_session_is_one_click(self):
+        r = self.row()
+        self.assertEqual((r["title"], r["busy"], r["session"]["id"]), ("Start voice in gamma", False, "c"))
+
+    def test_busy_last_session_waits(self):
+        r = self.row(last="b")
+        self.assertEqual((r["title"], r["busy"]), ("Start voice in beta when idle", True))
+
+    def test_no_row_when_it_does_not_apply(self):
+        self.assertIsNone(self.row(last=None))
+        self.assertIsNone(self.row(last="gone"))
+        self.assertIsNone(self.row(ready=False))
+        self.assertIsNone(self.row(it2=None))
+        self.assertIsNone(self.row(voice={"on": True, "session_id": "a"}))
+
+    def test_other_sessions_exclude_the_last(self):
+        out = vs.rows(self.S, {"session_id": "c"}, self.OFF, True, "it2", resume=True)
+        self.assertEqual([r["title"] for r in out], ["alpha"])
+
+    def test_only_the_last_session_idle_leaves_no_others(self):
+        out = vs.rows([self.S[2]], {"session_id": "c"}, self.OFF, True, "it2", resume=True)
+        self.assertEqual([(r["title"], r["enabled"]) for r in out], [(vs.NONE_OTHER, False)])
+
+    def test_ended_last_session_is_said_and_the_idle_ones_stay(self):
+        out = vs.rows(self.S, {"session_id": "zzz"}, self.OFF, True, "it2")
+        self.assertEqual([r["title"] for r in out], [vs.LAST_ENDED, "alpha", "gamma"])
+        self.assertFalse(out[0]["enabled"])
+
+    def test_item_hidden_while_voice_is_on(self):
+        # on with a lapsed lease is still on: voice_state no longer looks at last_listen
+        self.assertIsNone(self.row(voice={"on": True, "session_id": "c", "paused": False}))
+
+    def test_idle_notice_text(self):
+        self.assertEqual(vs.idle_notice("main"), "main is idle \u2014 click to start voice")
+
+    def test_armed_title_says_to_click_to_cancel(self):
+        self.assertEqual(vs.armed_title("main"), "Starting voice in main when idle\u2026 (click to cancel)")
+
+
+class PendingTests(unittest.TestCase):
+    def sess(self, status):
+        return [{"id": "m", "name": "main", "status": status}]
+
+    def test_waits_while_busy_then_goes_when_idle(self):
+        p = vs.Pending(self.sess("busy")[0], 100.0)
+        self.assertEqual(p.tick(101.0, self.sess("busy")), "waiting")
+        self.assertEqual(p.tick(150.0, self.sess("waiting")), "waiting")
+        self.assertEqual(p.tick(151.0, self.sess("idle")), "go")
+
+    def test_gives_up_after_five_minutes(self):
+        p = vs.Pending(self.sess("busy")[0], 100.0)
+        self.assertEqual(p.tick(100.0 + vs.WAIT_S - 1, self.sess("busy")), "waiting")
+        self.assertEqual(p.tick(100.0 + vs.WAIT_S, self.sess("busy")), "timeout")
+
+    def test_idle_at_the_deadline_still_goes(self):
+        p = vs.Pending(self.sess("busy")[0], 100.0)
+        self.assertEqual(p.tick(100.0 + vs.WAIT_S + 5, self.sess("idle")), "go")
+
+    def test_session_ended_mid_wait(self):
+        p = vs.Pending(self.sess("busy")[0], 100.0)
+        self.assertEqual(p.tick(110.0, []), "gone")
+
+
 class VoiceStateTests(Env):
     def write(self, **kw):
         (self.home / "session").write_text(json.dumps(kw))
 
-    def test_on_needs_live_owner_and_recent_listen(self):
+    def test_on_needs_a_live_owner_not_a_recent_listen(self):
         now = time.time()
         self.write(on=True, owner=os.getpid(), last_listen=now, session_id="a")
-        self.assertEqual(vs.voice_state(self.home, now), {"on": True, "session_id": "a"})
+        self.assertEqual(vs.voice_state(self.home, now), {"on": True, "session_id": "a", "paused": False})
+        # listen() blocks for minutes: a lapsed 90 s lease is still voice on
         self.write(on=True, owner=os.getpid(), last_listen=now - 500, session_id="a")
+        self.assertTrue(vs.voice_state(self.home, now)["on"])
+        self.write(on=True, owner=2 ** 22 + 12345, last_listen=now, session_id="a")
         self.assertFalse(vs.voice_state(self.home, now)["on"])
         self.write(on=False)
         self.assertFalse(vs.voice_state(self.home, now)["on"])
+
+    def test_paused_file_is_reported(self):
+        self.write(on=True, owner=os.getpid(), session_id="a")
+        (self.home / "paused").write_text("")
+        self.assertTrue(vs.voice_state(self.home)["paused"])
+        out = vs.rows([{"id": "a", "name": "alpha", "status": "idle"}], None,
+                      vs.voice_state(self.home), True, "it2")
+        self.assertEqual(out[0]["title"], "Voice is already on in alpha (paused)")
 
     def test_missing_file(self):
         self.assertFalse(vs.voice_state(self.home)["on"])

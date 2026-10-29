@@ -130,6 +130,10 @@ class App(rumps.App):
         self.engine = Engine()
         self.status = rumps.MenuItem("Starting engine…")
         self.toggle = rumps.MenuItem("Stop engine", callback=self.on_toggle)
+        self.resume = rumps.MenuItem("Start voice in last session", callback=self.on_resume)
+        self.resume_row = None                     # the one-click row for the last voice session, or None
+        self.pending = None                        # voice_start.Pending while a busy session is awaited
+        self.firing = None                         # the session being typed into, while a start is in flight
         self.start_voice = rumps.MenuItem(voice_start.TITLE)
         self.start_rows = None                     # the last rows drawn, so the submenu is rebuilt only on change
         self.start_checked = 0.0
@@ -147,12 +151,13 @@ class App(rumps.App):
                      self.away_status, self.away_toggle, self.bridge_item):
             self.phone_menu.add(rumps.separator if item is None else item)
         self.menu = [self.status,                                  # what Larmor is doing
-                     None, self.start_voice, self.pause, self.toggle,   # voice
+                     None, self.resume, self.start_voice, self.pause, self.toggle,   # voice
                      None, self.phone_menu,                         # phone: pairing, Away, bridge
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
         self.was_ready = None
+        rumps.notifications(self.on_notification)
         self.engine.start()
         rumps.Timer(self.refresh, 1).start()
 
@@ -185,6 +190,8 @@ class App(rumps.App):
         self.phone_status.title = phone_menu.status_line(phone_menu.is_paired(), bridge_running)
         ready = st == "ready"
         self.refresh_start_voice(ready)
+        self.tick_pending(ready)
+        self.draw_resume()
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
         if just_ready:
@@ -200,11 +207,14 @@ class App(rumps.App):
             return
         self.start_checked = time.time()
         try:
-            rows = voice_start.rows(voice_start.live_sessions(), voice_start.last_voice(),
-                                    voice_start.voice_state(), ready, voice_start.find_it2())
+            sessions, last = voice_start.live_sessions(), voice_start.last_voice()
+            voice, it2 = voice_start.voice_state(), voice_start.find_it2()
+            self.resume_row = voice_start.resume_row(sessions, last, voice, ready, it2)
+            rows = voice_start.rows(sessions, last, voice, ready, it2, resume=bool(self.resume_row))
         except Exception as e:  # noqa: BLE001
             self.log("start voice rows failed:", e)
             return
+        self.start_voice.title = "Start voice in another session" if self.resume_row else voice_start.TITLE
         key = [(r["title"], r["enabled"], r["session"] and r["session"]["id"]) for r in rows]
         if key == self.start_rows:
             return
@@ -219,21 +229,115 @@ class App(rumps.App):
                 item.session = row["session"]
             self.start_voice.add(item)
 
+    def draw_resume(self):
+        """Shows the one-click item while it applies (or while a wait is armed), else hides it."""
+        if self.firing:
+            title = "Starting voice in %s\u2026" % self.firing["name"]
+        elif self.pending:
+            title = voice_start.armed_title(self.pending.session["name"])
+        elif self.resume_row:
+            title = self.resume_row["title"]
+        else:
+            title = None
+        try:
+            if title and self.resume.title != title:
+                self.resume.title = title
+            self.resume._menuitem.setHidden_(title is None)
+        except Exception as e:  # noqa: BLE001
+            self.log("resume item failed:", e)
+
+    def tick_pending(self, ready: bool = True):
+        """Once a second while a busy session is awaited. It never types: the turn ending doesn't
+        mean the prompt is empty (Eric may be drafting). It cancels itself if voice came on or the
+        engine isn't ready, and on idle it tells Eric, who starts voice with the menu item or the
+        notification."""
+        if not self.pending:
+            return
+        try:
+            if voice_start.voice_state()["on"]:
+                self.pending = None                # someone started voice meanwhile
+                return
+            state = self.pending.tick(time.time(), voice_start.live_sessions())
+        except Exception as e:  # noqa: BLE001
+            self.log("pending check failed:", e)
+            return
+        if state == "waiting":
+            return
+        session, self.pending = self.pending.session, None
+        if state == "go" and not ready:
+            self.notify("Voice didn't start", "%s is idle, but Larmor's engine isn't ready." % session["name"])
+        elif state == "go":
+            self.start_checked = 0                 # redraw now: the item reads "Start voice in <name>"
+            self.notify("Larmor", voice_start.idle_notice(session["name"]), data={"larmor": "resume"})
+        else:
+            self.notify("Voice didn't start", "%s %s." % (
+                session["name"], "ended" if state == "gone" else
+                "stayed busy for %d minutes" % (voice_start.WAIT_S // 60)))
+
+    def on_resume(self, sender=None):
+        """One click (or a click on the idle notification): start voice in the last voice session,
+        or wait for it if it is busy. The state is read again here, because the row can be up to
+        4 s old. A click while a wait is armed cancels it, and one while a start is in flight is
+        ignored."""
+        if self.firing:
+            return
+        if self.pending:
+            self.pending = None
+            self.draw_resume()
+            return
+        row = self.resume_row
+        if not row:
+            return
+        try:
+            fresh = next((s for s in voice_start.live_sessions() if s["id"] == row["session"]["id"]), None)
+        except Exception as e:  # noqa: BLE001
+            self.log("resume check failed:", e)
+            return
+        if not fresh:
+            self.notify("Voice didn't start", "%s has ended." % row["session"]["name"])
+            self.start_checked = 0
+        elif fresh["status"] == "idle":
+            self.start_session(fresh)
+        else:
+            self.pending = voice_start.Pending(fresh, time.time())
+            self.draw_resume()
+
+    def notify(self, title, why, data=None):
+        self.log("start voice:", why)
+        try:
+            rumps.notification("Larmor", title, why, data=data)
+        except RuntimeError:                       # no Info.plist next to the venv's python
+            pass
+
+    def on_notification(self, info):
+        try:                                       # rumps hands over a Notification (a mapping of the data)
+            wanted = info.get("larmor") == "resume"
+        except AttributeError:
+            wanted = False
+        if wanted:
+            self.on_resume()
+
     def on_start_voice(self, sender):
-        """Types /larmor into the chosen session's tab, then checks voice came on. Runs off the
-        menu thread: the typing waits on iTerm, the check on the session."""
-        session = sender.session
+        self.pending = None                        # a row picked by hand replaces an armed wait
+        self.start_session(sender.session)
+
+    def start_session(self, session):
+        """Types /larmor into the session's tab, then checks voice came on. Runs off the
+        menu thread: the typing waits on iTerm, the check on the session. One at a time."""
+        if self.firing:
+            return
+        self.firing = session
+        self.draw_resume()
 
         def work():
-            why = voice_start.start_in(session)
-            if not why and not voice_start.confirmed(session["id"]):
-                why = "Typed /larmor into %s, but voice didn't start. Check that tab." % session["name"]
-            if why:
-                self.log("start voice:", why)
-                try:
-                    rumps.notification("Larmor", "Voice didn't start", why)
-                except RuntimeError:               # no Info.plist next to the venv's python
-                    pass
+            try:
+                why = voice_start.start_in(session)
+                if not why and not voice_start.confirmed(session["id"]):
+                    why = "Typed /larmor into %s, but voice didn't start. Check that tab." % session["name"]
+                if why:
+                    self.notify("Voice didn't start", why)
+            finally:
+                self.firing = None
 
         threading.Thread(target=work, daemon=True).start()
 

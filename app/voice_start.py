@@ -7,8 +7,8 @@ is fixed here, and a session that is busy mid-turn is refused, because the line 
 or land in a permission prompt.
 
 Sessions come from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, name, status). The
-first menu row is the last session that held voice mode (~/.larmor/last-voice.json, written
-by the claim hook). Stdlib only, so it runs on either Python.
+menu's first item is "Start voice in <last session>" (~/.larmor/last-voice.json, written by
+the claim hook); a click on a busy last session waits for it to go idle (Pending). Stdlib only, so it runs on either Python.
 """
 import json
 import os
@@ -23,7 +23,9 @@ TITLE = "Start voice"
 NO_IT2 = "Needs iTerm's it2 command (install it, then turn on iTerm > Settings > General > Magic > Python API)"
 NOT_READY = "Larmor's engine isn't ready yet"
 NONE_IDLE = "No idle Claude Code session"
-LEASE_S = 90.0                      # the same lease larmor_server uses for the voice owner
+NONE_OTHER = "No other idle Claude Code session"
+LAST_ENDED = "Last voice session ended"
+WAIT_S = 300.0                      # how long a click on a busy session waits for it to go idle
 # iTerm ships it2 inside the app (not on PATH), the same folders Once Upon a Diff's board looks in
 IT2_DIRS = (
     "~/Applications/iTerm.app/Contents/Resources/utilities",
@@ -109,15 +111,17 @@ def tab_for_tty(it2: str, tty: str) -> Optional[str]:
 
 
 def voice_state(base: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:
-    """{on, session_id}: on only while the holder is alive and listened within the lease."""
-    now = time.time() if now is None else now
+    """{on, session_id, paused}: on while ~/.larmor/session says on and its owner (the session's
+    MCP server) is alive. Not the 90 s listen lease: listen() blocks for minutes, so the lease
+    lapses while voice is on. The server ends voice itself after 10 quiet minutes, and when the
+    owner dies the file is stale."""
+    home_dir = base or home()
     try:
-        data = json.loads(((base or home()) / "session").read_text())
+        data = json.loads((home_dir / "session").read_text())
     except (OSError, ValueError):
-        return {"on": False, "session_id": None}
-    held = bool(data.get("on")) and _alive(data.get("owner")) \
-        and now - float(data.get("last_listen") or 0) <= LEASE_S
-    return {"on": held, "session_id": data.get("session_id")}
+        return {"on": False, "session_id": None, "paused": False}
+    held = bool(data.get("on")) and _alive(data.get("owner"))
+    return {"on": held, "session_id": data.get("session_id"), "paused": (home_dir / "paused").exists()}
 
 
 def last_voice(base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -128,9 +132,32 @@ def last_voice(base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) and data.get("session_id") else None
 
 
+def resume_row(sessions: List[Dict[str, Any]], last: Optional[Dict[str, Any]], voice: Dict[str, Any],
+               engine_ready: bool, it2: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The one-click row for the last voice session: {title, session, busy}, or None when it
+    doesn't apply (no it2, engine not ready, voice already on, no last session, or it ended)."""
+    if not it2 or not engine_ready or voice["on"] or not last:
+        return None
+    s = next((x for x in sessions if x["id"] == last["session_id"]), None)
+    if not s:
+        return None
+    busy = s["status"] != "idle"
+    return {"title": "Start voice in %s%s" % (s["name"], " when idle" if busy else ""),
+            "session": s, "busy": busy}
+
+
+def idle_notice(name: str) -> str:
+    return "%s is idle \u2014 click to start voice" % name
+
+
+def armed_title(name: str) -> str:
+    return "Starting voice in %s when idle\u2026 (click to cancel)" % name
+
+
 def rows(sessions: List[Dict[str, Any]], last: Optional[Dict[str, Any]], voice: Dict[str, Any],
-         engine_ready: bool, it2: Optional[str]) -> List[Dict[str, Any]]:
-    """The submenu: [{title, session (or None), enabled}]. The last voice owner comes first."""
+         engine_ready: bool, it2: Optional[str], resume: bool = False) -> List[Dict[str, Any]]:
+    """The submenu: [{title, session (or None), enabled}]. The last voice owner comes first,
+    unless resume is set: then the one-click row has it and this list is the other sessions."""
     if not it2:
         return [{"title": NO_IT2, "session": None, "enabled": False}]
     if not engine_ready:
@@ -138,16 +165,40 @@ def rows(sessions: List[Dict[str, Any]], last: Optional[Dict[str, Any]], voice: 
     names = {s["id"]: s["name"] for s in sessions}
     if voice["on"]:
         who = names.get(voice["session_id"], "another session")
-        return [{"title": "Voice is already on in %s" % who, "session": None, "enabled": False}]
+        return [{"title": "Voice is already on in %s%s" % (who, " (paused)" if voice.get("paused") else ""),
+                 "session": None, "enabled": False}]
     idle = [s for s in sessions if s["status"] == "idle"]
     out = []
     first = next((s for s in sessions if last and s["id"] == last["session_id"]), None)
-    if first:
+    if last and not first:
+        out.append({"title": LAST_ENDED, "session": None, "enabled": False})
+    if first and not resume:
         ok = first["status"] == "idle"
         out.append({"title": "Last: %s%s" % (first["name"], "" if ok else " (busy)"),
                     "session": first if ok else None, "enabled": ok})
     out += [{"title": s["name"], "session": s, "enabled": True} for s in idle if s is not first]
-    return out or [{"title": NONE_IDLE, "session": None, "enabled": False}]
+    if not any(r["session"] for r in out):
+        out.append({"title": NONE_OTHER if resume else NONE_IDLE, "session": None, "enabled": False})
+    return out
+
+
+class Pending:
+    """A click on a busy session: wait for it to go idle, then start voice in it. Pure
+    bookkeeping (the caller owns the clock and the session list), so it tests without iTerm."""
+
+    def __init__(self, session: Dict[str, Any], now: float, wait_s: float = WAIT_S):
+        self.session = session
+        self.deadline = now + wait_s
+
+    def tick(self, now: float, sessions: List[Dict[str, Any]]) -> str:
+        """'go' (idle now, start it), 'waiting', 'gone' (session ended) or 'timeout'."""
+        fresh = next((s for s in sessions if s["id"] == self.session["id"]), None)
+        if not fresh:
+            return "gone"
+        self.session = fresh
+        if fresh["status"] == "idle":
+            return "go"
+        return "timeout" if now >= self.deadline else "waiting"
 
 
 def start_in(session: Dict[str, Any], it2: Optional[str] = None, directory: Optional[Path] = None,

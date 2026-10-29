@@ -2,6 +2,7 @@
 its timer. Larmor's own Python only (rumps); skipped elsewhere.
 """
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -39,7 +40,7 @@ class MenuLayoutTests(unittest.TestCase):
                   for item in app.menu.values()]
         self.assertEqual(titles, [
             "Starting engine…",
-            "---", "Start voice", "Pause voice", "Stop engine",
+            "---", "Start voice in last session", "Start voice", "Pause voice", "Stop engine",
             "---", "Phone",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
@@ -64,7 +65,7 @@ class MenuLayoutTests(unittest.TestCase):
             larmor_menubar.Engine.start, rumps.Timer = saved
         vs = larmor_menubar.voice_start
         saved_rows = vs.rows
-        vs.rows = lambda *args: [{"title": "No idle Claude Code session", "enabled": False, "session": None}]
+        vs.rows = lambda *args, **kw: [{"title": "No idle Claude Code session", "enabled": False, "session": None}]
         try:
             app.start_checked = 0
             app.refresh_start_voice(True)
@@ -72,6 +73,181 @@ class MenuLayoutTests(unittest.TestCase):
             vs.rows = saved_rows
         self.assertEqual(list(app.menu["Start voice"].keys()), ["No idle Claude Code session"])
 
+    def make_app(self):
+        saved = (larmor_menubar.Engine.start, rumps.Timer)
+        larmor_menubar.Engine.start = lambda engine: None
+        rumps.Timer = NoTimer
+        try:
+            return larmor_menubar.App()
+        finally:
+            larmor_menubar.Engine.start, rumps.Timer = saved
+
+    def test_resume_item_follows_the_last_session_and_the_armed_wait(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        busy = {"id": "m", "name": "main", "status": "busy", "pid": 1, "cwd": "", "updated": 1}
+        saved = vs.live_sessions
+        vs.live_sessions = lambda *a: [dict(busy)]
+        self.addCleanup(lambda: setattr(vs, "live_sessions", saved))
+        app.resume_row = {"title": "Start voice in main when idle", "session": busy, "busy": True}
+        app.draw_resume()
+        self.assertEqual(app.resume.title, "Start voice in main when idle")
+        self.assertFalse(app.resume._menuitem.isHidden())
+        app.on_resume(app.resume)                      # arms the wait
+        self.assertIsNotNone(app.pending)
+        self.assertEqual(app.resume.title, vs.armed_title("main"))
+        app.on_resume(app.resume)                      # second click cancels
+        self.assertIsNone(app.pending)
+        self.assertEqual(app.resume.title, "Start voice in main when idle")
+        app.resume_row = None
+        app.draw_resume()
+        self.assertTrue(app.resume._menuitem.isHidden())
+
+    def armed(self, status="busy"):
+        """An app with a wait armed on a session; stubs for the session files and the notifier."""
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        self.sess = {"id": "m", "name": "main", "status": "busy", "pid": 1, "cwd": "", "updated": 1}
+        self.live = [dict(self.sess, status=status)]
+        self.on = False
+        self.started, self.notes = [], []
+        app.start_session = self.started.append
+        app.notify = lambda title, why, data=None: self.notes.append((title, why, data))
+        saved = (vs.live_sessions, vs.voice_state)
+        vs.live_sessions = lambda *a: [dict(s) for s in self.live]
+        vs.voice_state = lambda *a: {"on": self.on, "session_id": None, "paused": False}
+        self.addCleanup(lambda: setattr(vs, "live_sessions", saved[0]) or setattr(vs, "voice_state", saved[1]))
+        app.pending = vs.Pending(self.sess, time.time())
+        return app
+
+    def test_idle_notifies_and_never_types(self):
+        app = self.armed()
+        app.tick_pending(True)
+        self.assertEqual(self.notes, [])
+        self.live[0]["status"] = "idle"
+        app.tick_pending(True)
+        self.assertEqual(self.started, [])             # the turn ending doesn't mean the prompt is empty
+        self.assertIsNone(app.pending)
+        self.assertEqual(self.notes, [("Larmor", "main is idle \u2014 click to start voice", {"larmor": "resume"})])
+        self.assertEqual(app.start_checked, 0)         # the item is redrawn as "Start voice in main"
+
+    def test_wait_cancels_itself_when_voice_comes_on(self):
+        app = self.armed()
+        self.on = True
+        self.live[0]["status"] = "idle"
+        app.tick_pending(True)
+        self.assertIsNone(app.pending)
+        self.assertEqual((self.started, self.notes), ([], []))
+
+    def test_engine_not_ready_when_it_would_fire_cancels_with_a_note(self):
+        app = self.armed()
+        self.live[0]["status"] = "idle"
+        app.tick_pending(False)
+        self.assertIsNone(app.pending)
+        self.assertEqual(self.started, [])
+        self.assertIn("engine isn't ready", self.notes[0][1])
+
+    def test_timeout_and_ended_notify(self):
+        app = self.armed()
+        app.pending.deadline = time.time() - 1
+        app.tick_pending(True)
+        self.assertIsNone(app.pending)
+        self.assertEqual(self.notes[-1][1], "main stayed busy for 5 minutes.")
+        app = self.armed()
+        self.live = []
+        app.tick_pending(True)
+        self.assertEqual(self.notes[-1][1], "main ended.")
+
+    def test_click_on_a_stale_idle_row_arms_when_the_session_went_busy(self):
+        app = self.armed(status="busy")
+        app.pending = None
+        app.resume_row = {"title": "Start voice in main", "session": dict(self.sess, status="idle"), "busy": False}
+        app.on_resume()
+        self.assertEqual(self.started, [])
+        self.assertIsNotNone(app.pending)
+
+    def test_click_on_a_stale_busy_row_fires_when_the_session_went_idle(self):
+        app = self.armed(status="idle")
+        app.pending = None
+        app.resume_row = {"title": "x", "session": dict(self.sess), "busy": True}
+        app.on_resume()
+        self.assertEqual([s["id"] for s in self.started], ["m"])
+        self.assertIsNone(app.pending)
+
+    def test_click_on_an_ended_session_says_so(self):
+        app = self.armed()
+        app.pending = None
+        self.live = []
+        app.resume_row = {"title": "x", "session": dict(self.sess), "busy": False}
+        app.on_resume()
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.notes[0][1], "main has ended.")
+
+    def test_clicks_are_ignored_while_a_start_is_in_flight(self):
+        app = self.armed(status="idle")
+        app.pending = None
+        app.resume_row = {"title": "x", "session": dict(self.sess), "busy": False}
+        app.firing = self.sess
+        app.on_resume()
+        self.assertEqual(self.started, [])
+        app.draw_resume()
+        self.assertEqual(app.resume.title, "Starting voice in main\u2026")
+
+    def test_start_session_latches_until_the_work_finishes(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        calls, release = [], __import__("threading").Event()
+        saved = (vs.start_in, vs.confirmed)
+        vs.start_in = lambda s: calls.append(s["id"]) or release.wait(5) and None
+        vs.confirmed = lambda sid: True
+        try:
+            app.start_session({"id": "m", "name": "main"})
+            app.start_session({"id": "m", "name": "main"})   # a second click while the first is in flight
+            self.assertEqual(calls, ["m"])
+            self.assertIsNotNone(app.firing)
+            release.set()
+            for _ in range(100):
+                if app.firing is None:
+                    break
+                time.sleep(0.02)
+            self.assertIsNone(app.firing)
+        finally:
+            vs.start_in, vs.confirmed = saved
+
+    def test_picking_a_row_by_hand_cancels_the_wait(self):
+        app = self.armed()
+        class Row: session = {"id": "other", "name": "other"}
+        app.on_start_voice(Row)
+        self.assertIsNone(app.pending)
+        self.assertEqual([s["id"] for s in self.started], ["other"])
+
+    def test_notification_click_starts_voice(self):
+        app = self.armed(status="idle")
+        app.pending = None
+        app.resume_row = {"title": "x", "session": dict(self.sess), "busy": False}
+        app.on_notification({"larmor": "resume"})
+        self.assertEqual([s["id"] for s in self.started], ["m"])
+        self.started.clear()
+        app.on_notification({"other": 1})
+        app.on_notification(None)
+        self.assertEqual(self.started, [])
+
+    def test_submenu_is_retitled_when_the_one_click_item_is_there(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        saved = (vs.live_sessions, vs.last_voice, vs.voice_state, vs.find_it2)
+        idle = {"id": "m", "name": "main", "status": "idle", "pid": 1, "cwd": "", "updated": 1}
+        vs.live_sessions = lambda *a: [idle]
+        vs.last_voice = lambda *a: {"session_id": "m"}
+        vs.voice_state = lambda *a: {"on": False, "session_id": None, "paused": False}
+        vs.find_it2 = lambda *a: "it2"
+        try:
+            app.start_checked = 0
+            app.refresh_start_voice(True)
+        finally:
+            vs.live_sessions, vs.last_voice, vs.voice_state, vs.find_it2 = saved
+        self.assertEqual(app.start_voice.title, "Start voice in another session")
+        self.assertEqual(app.resume_row["title"], "Start voice in main")
 
 if __name__ == "__main__":
     unittest.main()

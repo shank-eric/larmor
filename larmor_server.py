@@ -174,8 +174,13 @@ def _touch(field: str) -> None:
     if not s.get("on"):
         return
     s[field] = time.time()
+    tmp = SESSION.with_name("session.%d.%d.tmp" % (os.getpid(), threading.get_ident()))
     try:
-        SESSION.write_text(json.dumps(s))
+        tmp.write_text(json.dumps(s))
+        if _read_session().get("on"):            # the menu's Stop voice may have landed since the read
+            os.replace(tmp, SESSION)
+        else:
+            tmp.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -232,6 +237,7 @@ def listen(timeout_s: float = 300.0) -> str:
     order. Returns "(silence)" on timeout. Call speak() first if you owe the
     user a reply; call listen() again right after to keep the conversation.
     """
+    _check_menu_stop()
     if _calls["off_why"] and not _ear_alive():
         return AUTO_OFF_NOTE.format(why=_calls["off_why"])
     with _call():
@@ -268,6 +274,8 @@ def _listen(timeout_s: float) -> str:
             break
         if _paused():                            # checked each poll: a pause mid-listen returns too
             return LISTEN_PAUSED_NOTE
+        if _stopped_from_menu_or_off():          # the menu's Stop voice, or the idle watch, ended it
+            return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         if time.time() >= deadline:
             break
         time.sleep(POLL_S)
@@ -342,14 +350,45 @@ def _auto_off(why: str) -> None:
     """end_voice() on the agent's behalf; only flips the session if it's still ours."""
     if _read_session().get("owner") == OWNER:
         SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
+        PAUSED.unlink(missing_ok=True)           # a pause belongs to the voice that ended
     _stop_ear()
     _calls["off_why"] = why
     _metric("voice_auto_off", why=why)
 
 
+def _menu_stopped() -> bool:
+    """True when the menu bar's Stop voice marked this server's session off (see
+    app/voice_start.stop_voice). end_voice and _auto_off write no owner, so they never match."""
+    s = _read_session()
+    return s.get("on") is False and s.get("stopped_by") == "menu" and s.get("owner") == OWNER
+
+
+def _check_menu_stop() -> bool:
+    """Honour the menu's Stop voice: let go of the mic and tell the agent (once)."""
+    if _calls["off_why"] or not _menu_stopped():
+        return False
+    _auto_off("the user stopped voice from the menu")
+    return True
+
+
+_menu_check = {"at": 0.0}
+
+
+def _stopped_from_menu_or_off() -> bool:
+    """For the listen poll: the menu's stop (the session file is read at most every 0.5 s), or
+    a watch-thread auto-off that already shut the ear."""
+    now = time.monotonic()
+    if now - _menu_check["at"] >= 0.5:
+        _menu_check["at"] = now
+        _check_menu_stop()
+    return bool(_calls["off_why"]) and not _ear_alive()
+
+
 def _idle_watch() -> None:
     while _ear_alive():
-        time.sleep(min(5.0, IDLE_OFF_S / 4))
+        time.sleep(min(1.0, IDLE_OFF_S / 4))
+        if _check_menu_stop():
+            return
         with _calls_lock:
             idle = _calls["in_flight"] == 0 and time.time() - _calls["last"] > IDLE_OFF_S
         if idle and _ear_alive():
@@ -364,6 +403,7 @@ def speak(text: str) -> str:
     Keep it to 1-3 spoken sentences — detail belongs on the terminal, not in
     the voice. Never speak markdown, code, or file paths.
     """
+    _check_menu_stop()
     if not _ear_alive():
         if _calls["off_why"]:
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
@@ -545,6 +585,7 @@ def end_voice() -> str:
     """Leave voice mode. Call when the user says stop / that's all / exit voice."""
     _wait_quiet(10)
     SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
+    PAUSED.unlink(missing_ok=True)               # so the menu doesn't keep saying "paused"
     _stop_ear()
     _calls["off_why"] = None
     _metric("voice_end")

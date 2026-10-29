@@ -321,5 +321,115 @@ class SpeakTests(unittest.TestCase):
         self.assertEqual([e["kind"] for e in self.notify_lines()], ["waiting"])
 
 
+class StoppableProc:
+    def __init__(self):
+        self.stopped = False
+
+    def poll(self):
+        return 0 if self.stopped else None
+
+    def terminate(self):
+        self.stopped = True
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        self.stopped = True
+
+
+@unittest.skipIf(srv is None, SKIP)
+class MenuStopTests(unittest.TestCase):
+    """The menu bar's Stop voice marks the session file off (app/voice_start.stop_voice); this
+    server lets go of the mic and tells the agent. end_voice and the auto-offs write no owner."""
+
+    def setUp(self):
+        saved = (srv._ear["proc"], dict(srv._calls))
+        self.addCleanup(lambda: (srv._ear.update(proc=saved[0]), srv._calls.update(saved[1])))
+        self.proc = srv._ear["proc"] = StoppableProc()
+        srv._calls["off_why"] = None
+        srv._menu_check["at"] = 0.0
+
+    def mark(self, **kw):
+        data = {"on": False, "since": time.time(), "stopped_by": "menu", "owner": srv.OWNER, "session_id": "s1"}
+        data.update(kw)
+        pc.write_json(srv.SESSION, data)
+
+    def test_marker_ends_the_ear_and_the_agent_is_told_by_listen_and_speak(self):
+        self.mark()
+        self.assertTrue(srv._check_menu_stop())
+        self.assertTrue(self.proc.stopped)
+        self.assertIn("stopped voice from the menu", srv._calls["off_why"])
+        self.assertIn("switched itself off", srv.listen(0.1))
+        self.assertIn("switched itself off", srv.speak("hello"))
+        self.assertFalse(srv._check_menu_stop())                   # once
+
+    def test_listen_notices_it_by_itself(self):
+        self.mark()
+        out = srv.listen(5.0)
+        self.assertIn("stopped voice from the menu", out)
+        self.assertTrue(self.proc.stopped)
+
+    def test_the_listen_poll_notices_a_stop_that_comes_mid_listen(self):
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER, "session_id": "s1"})
+        with mock.patch.object(srv, "_ear_audio_up", lambda s: True), \
+                mock.patch.object(srv, "_loading", lambda: False):
+            threading.Timer(0.3, self.mark).start()
+            t0 = time.time()
+            out = srv.listen(5.0)
+        self.assertIn("stopped voice from the menu", out)
+        self.assertLess(time.time() - t0, 3.0)
+
+    def test_idle_watch_picks_the_marker_up_while_the_agent_works(self):
+        self.mark()
+        watch = threading.Thread(target=srv._idle_watch, daemon=True)
+        watch.start()
+        watch.join(5)
+        self.assertFalse(watch.is_alive())
+        self.assertTrue(self.proc.stopped)
+
+    def test_touch_does_not_undo_a_stop_that_landed_after_its_read(self):
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER, "session_id": "s1"})
+        real_read = srv._read_session
+        calls = []
+
+        def read():
+            out = real_read()
+            calls.append(1)
+            if len(calls) == 1:                    # the first read is _touch's; the Stop lands after it
+                self.mark()
+            return out
+
+        with mock.patch.object(srv, "_read_session", read):
+            srv._touch("last_listen")
+        data = real_read()
+        self.assertEqual((data["on"], data.get("stopped_by")), (False, "menu"))
+        self.assertEqual([p.name for p in srv.SESSION.parent.glob("session.*.tmp")], [])
+
+    def test_touch_still_stamps_a_live_session(self):
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+        srv._touch("last_listen")
+        self.assertGreater(srv._read_session()["last_listen"], 0)
+
+    def test_end_voice_and_auto_off_clear_a_pause(self):
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+        srv.PAUSED.touch()
+        srv._auto_off("test")
+        self.assertFalse(srv.PAUSED.exists())
+        srv.PAUSED.touch()
+        with mock.patch.object(srv, "_wait_quiet", lambda s: None):
+            srv.end_voice()
+        self.assertFalse(srv.PAUSED.exists())
+
+    def test_end_voice_style_off_and_other_owners_do_not_match(self):
+        pc.write_json(srv.SESSION, {"on": False, "since": time.time()})        # end_voice
+        self.assertFalse(srv._check_menu_stop())
+        self.mark(owner=srv.OWNER + 1)                                          # another session's server
+        self.assertFalse(srv._check_menu_stop())
+        self.mark(on=True)                                                      # not off
+        self.assertFalse(srv._check_menu_stop())
+        self.assertFalse(self.proc.stopped)
+
+
 if __name__ == "__main__":
     unittest.main()

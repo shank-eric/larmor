@@ -2,6 +2,7 @@
 the claim hook's last-voice file. Stdlib only, so it runs on both Pythons."""
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -41,6 +42,148 @@ class Env(unittest.TestCase):
                         "exit 0; fi\nexit %d\n" % (log, json.dumps(tabs), 0 if run_ok else 1))
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return str(path), log
+
+
+class VoiceItemsTests(unittest.TestCase):
+    def test_off_shows_start_only(self):
+        self.assertEqual(vs.voice_items({"on": False, "paused": False}),
+                         {"start": True, "pause": False, "stop": False, "pause_title": "Pause voice"})
+
+    def test_on_shows_pause_and_stop_and_hides_start(self):
+        self.assertEqual(vs.voice_items({"on": True, "paused": False}),
+                         {"start": False, "pause": True, "stop": True, "pause_title": "Pause voice"})
+
+    def test_on_and_paused_offers_resume(self):
+        out = vs.voice_items({"on": True, "paused": True})
+        self.assertEqual((out["pause_title"], out["stop"], out["start"]), ("Resume voice", True, False))
+
+    def test_a_pause_that_outlived_voice_keeps_its_resume_row(self):
+        out = vs.voice_items({"on": False, "paused": True})
+        self.assertEqual((out["pause"], out["pause_title"], out["stop"], out["start"]),
+                         (True, "Resume voice", False, True))
+
+    def test_a_stale_session_file_counts_as_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            (Path(tmp) / "session").write_text(json.dumps({"on": True, "owner": dead.pid}))
+            self.assertFalse(vs.voice_items(vs.voice_state(Path(tmp)))["stop"])
+
+
+class SetPausedTests(Env):
+    def test_pause_needs_voice_on(self):
+        self.assertEqual(vs.set_paused(True, self.home), "Voice isn't on")
+        self.assertFalse((self.home / "paused").exists())
+
+    def test_pause_and_resume_toggle_the_file(self):
+        (self.home / "session").write_text(json.dumps({"on": True, "owner": os.getpid()}))
+        self.assertEqual(vs.set_paused(True, self.home), "")
+        self.assertTrue((self.home / "paused").exists())
+        self.assertEqual(vs.set_paused(False, self.home), "")
+        self.assertFalse((self.home / "paused").exists())
+        self.assertEqual(vs.set_paused(False, self.home), "")     # safe twice
+
+
+class StopVoiceTests(Env):
+    """The menu's Stop voice: the session file it writes, and the guard on ending the ear."""
+    OWNER = os.getpid()
+    EAR = 4242
+    EAR_CMD = "/venv/bin/python /x/larmor/larmor_ear.py"
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "session").write_text(json.dumps(
+            {"on": True, "since": 1, "owner": self.OWNER, "last_listen": 5, "session_id": "s1"}))
+        (self.home / "paused").touch()
+        (self.home / "ear.json").write_text(json.dumps({"port": 1, "pid": self.EAR}))
+        self.killed = []
+        self.cmd, self.ppid = self.EAR_CMD, self.OWNER
+
+    def stop(self):
+        return vs.stop_voice(self.home, now=77.0, grace_s=0, command_of=lambda pid: self.cmd,
+                             ppid_of=lambda pid: self.ppid, kill=lambda pid, sig: self.killed.append((pid, sig)))
+
+    def test_writes_off_with_the_menu_marker_keeping_owner_and_session(self):
+        self.assertEqual(self.stop(), "")
+        data = json.loads((self.home / "session").read_text())
+        self.assertEqual(data, {"on": False, "since": 77.0, "stopped_by": "menu",
+                                "owner": self.OWNER, "session_id": "s1"})
+        self.assertFalse((self.home / "paused").exists())
+        self.assertFalse(vs.voice_state(self.home)["on"])
+
+    def test_ends_the_ear_of_the_stopped_session(self):
+        self.stop()
+        self.assertEqual(self.killed, [(self.EAR, signal.SIGTERM)])
+
+    def test_never_ends_a_process_that_is_not_the_ear(self):
+        self.cmd = "/venv/bin/python /x/larmor/engine/larmor_engine.py"      # the engine, or a reused pid
+        self.stop()
+        self.assertEqual(self.killed, [])
+
+    def test_never_ends_another_sessions_ear(self):
+        self.ppid = self.OWNER + 1
+        self.stop()
+        self.assertEqual(self.killed, [])
+
+    def test_no_ear_file_or_a_dead_ear_ends_nothing(self):
+        (self.home / "ear.json").unlink()
+        self.stop()
+        self.assertEqual(self.killed, [])
+        self.assertIsNone(vs._ear_pid(self.home))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        (self.home / "ear.json").write_text(json.dumps({"port": 1, "pid": dead.pid}))
+        self.assertIsNone(vs._ear_pid(self.home))
+
+    def test_waits_for_the_ear_to_go_by_itself_first(self):
+        (self.home / "ear.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}))
+        naps = []
+
+        def nap(s):
+            naps.append(s)
+            (self.home / "ear.json").unlink()                 # a new server shut its ear down
+
+        vs.stop_voice(self.home, grace_s=5, sleep=nap, command_of=lambda pid: self.cmd,
+                      ppid_of=lambda pid: self.ppid, kill=lambda pid, sig: self.killed.append(pid))
+        self.assertEqual((len(naps), self.killed), (1, []))
+
+    def test_a_marker_undone_by_the_servers_rewrite_is_put_back(self):
+        (self.home / "ear.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}))
+        naps = []
+
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 1:                    # the server's _touch rewrote the whole file
+                (self.home / "session").write_text(json.dumps({"on": True, "owner": self.OWNER, "last_listen": 9}))
+            else:
+                (self.home / "ear.json").unlink()  # the ear is gone
+
+        vs.stop_voice(self.home, now=88.0, grace_s=5, sleep=nap, command_of=lambda pid: self.cmd,
+                      ppid_of=lambda pid: self.ppid, kill=lambda pid, sig: self.killed.append(pid))
+        data = json.loads((self.home / "session").read_text())
+        self.assertEqual((data["on"], data["stopped_by"], data["owner"]), (False, "menu", self.OWNER))
+        self.assertEqual(self.killed, [])
+
+    def test_paused_is_cleared_only_after_the_ear_is_gone(self):
+        (self.home / "ear.json").write_text(json.dumps({"port": 1, "pid": os.getpid()}))
+        seen = []
+        vs.stop_voice(self.home, grace_s=0, command_of=lambda pid: self.cmd, ppid_of=lambda pid: self.ppid,
+                      kill=lambda pid, sig: self.killed.append(pid),
+                      sleep=lambda s: (seen.append((self.home / "paused").exists()),
+                                       (self.home / "ear.json").unlink(missing_ok=True)))
+        self.assertEqual(self.killed, [os.getpid()])
+        self.assertEqual(seen, [True])             # still paused while it waited for the ear
+        self.assertFalse((self.home / "paused").exists())
+
+    def test_no_shared_temp_name_is_left_behind(self):
+        self.stop()
+        self.assertEqual([p.name for p in self.home.glob("session*")], ["session"])
+
+    def test_off_or_stale_is_refused_and_untouched(self):
+        (self.home / "session").write_text(json.dumps({"on": False, "since": 1}))
+        self.assertEqual(self.stop(), "Voice isn't on")
+        self.assertEqual(self.killed, [])
+        self.assertEqual(json.loads((self.home / "session").read_text()), {"on": False, "since": 1})
 
 
 class ListingTests(Env):

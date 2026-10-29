@@ -25,6 +25,7 @@ AWAY_SYMBOL = "iphone.radiowaves.left.and.right"
 SHOWS_AWAY = ("ready", "unloaded")            # engine states where the Away icon replaces the waveform
 TURN_ON_TITLE = "Turn on phone mode"
 TURN_OFF_TITLE = "Phone mode on, turn off"
+STOP_BRIDGE_TITLE = "Stop phone bridge"
 SET_BY = {"voice": "by voice", "phone": "from the phone", "menu": "from the menu",
           "typing": "by typing"}
 
@@ -70,3 +71,27 @@ def end_away(base=None) -> None:
         phone_contracts.away_path(base).unlink()
     except OSError:
         pass
+
+
+def stop_bridge(bridge, base=None) -> None:
+    """Stop phone bridge. If phone mode is on it ends first, the phone's "I'm back": the ear then
+    sends replies to the Mac before the phone's socket drops, so nothing is saved for a phone
+    that is going away. The voice session isn't told; its next line plays on the Mac."""
+    if phone_contracts.read_away(base)["on"]:
+        end_away(base)
+    bridge.stop()
+
+
+def start_phone_mode(bridge, autostart=None, base=None) -> str:
+    """Turn phone mode on and get the bridge listening. "" when on, else why not (the same
+    refusals start_away gives). With the menu bar's AwayAutostart given, it ticks once now
+    rather than at its next second, which starts the bridge (and keeps its stop-after-30-minutes
+    rule). Nothing starts a bridge that is already running."""
+    why = start_away(base)
+    if why:
+        return why
+    if autostart is not None:
+        autostart.tick()
+    elif not bridge.running:
+        bridge.start()
+    return ""

@@ -60,8 +60,8 @@ class EndAwayTests(unittest.TestCase):
             away_menu.end_away(base)
 
 
-class StartAwayTests(unittest.TestCase):
-    """The menu's "Turn on phone mode" makes the checks set_away(True) makes."""
+class AwayEnv(unittest.TestCase):
+    """A temp Larmor home, a signed firewall and no network check."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -76,6 +76,10 @@ class StartAwayTests(unittest.TestCase):
 
     def pair(self):
         pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.base)
+
+
+class StartAwayTests(AwayEnv):
+    """The menu's "Turn on phone mode" makes the checks set_away(True) makes."""
 
     def test_toggle_title_follows_the_flag(self):
         self.assertEqual(away_menu.toggle_title(False), "Turn on phone mode")
@@ -106,6 +110,106 @@ class StartAwayTests(unittest.TestCase):
         pc.write_json(pc.config_path(self.base), {"keep_mac_mic": True})
         away_menu.start_away(self.base)
         self.assertTrue(pc.read_away(self.base)["keep_mac_mic"])
+
+
+class FakeBridge:
+    """A bridge process that is spawned, then binds its port after `bind_after` checks of
+    listening (None: never), and that lingers for `stop_lag` checks of running after stop()
+    (None: forever), like SIGINT to a bridge this process didn't start."""
+
+    def __init__(self, base, running=False, bind_after=0, stop_lag=0):
+        self.base, self.calls = base, []
+        self.spawned = self.bound = running
+        self.bind_after, self.stop_lag, self.stopping = bind_after, stop_lag, False
+
+    @property
+    def is_running(self):
+        return self.running
+
+    @is_running.setter
+    def is_running(self, value):
+        self.spawned = self.bound = bool(value)
+
+    @property
+    def running(self):
+        if self.stopping:
+            if self.stop_lag is None:
+                return True
+            if self.stop_lag > 0:
+                self.stop_lag -= 1
+                return True
+            self.stopping = self.spawned = self.bound = False
+        return self.spawned or self.bound
+
+    @property
+    def listening(self):
+        if self.spawned and not self.bound and self.bind_after is not None:
+            if self.bind_after <= 0:
+                self.bound = True
+            else:
+                self.bind_after -= 1
+        return self.bound
+
+    @property
+    def starting(self):
+        return self.spawned and not self.bound
+
+    def start(self, detach=False):
+        self.calls.append(("start", detach))
+        self.spawned = True
+
+    def stop(self):
+        self.calls.append(("stop", pc.read_away(self.base)["on"]))   # was phone mode already off?
+        self.stopping = True
+
+
+class FakeAutostart:
+    def __init__(self, bridge):
+        self.bridge, self.ticks = bridge, 0
+
+    def tick(self):
+        self.ticks += 1
+        self.bridge.start()
+
+
+class StopBridgeTests(AwayEnv):
+    def test_title(self):
+        self.assertEqual(away_menu.STOP_BRIDGE_TITLE, "Stop phone bridge")
+
+    def test_phone_mode_ends_before_the_bridge_stops(self):
+        self.pair()
+        away_menu.start_away(self.base)
+        bridge = FakeBridge(self.base, running=True)
+        away_menu.stop_bridge(bridge, self.base)
+        self.assertEqual(bridge.calls, [("stop", False)])           # the flag was gone when it stopped
+        self.assertFalse(pc.read_away(self.base)["on"])
+
+    def test_with_phone_mode_off_it_only_stops_the_bridge(self):
+        bridge = FakeBridge(self.base, running=True)
+        away_menu.stop_bridge(bridge, self.base)
+        self.assertEqual(bridge.calls, [("stop", False)])
+        self.assertFalse(bridge.running)            # a lag-free fake
+
+    def test_turn_on_ticks_the_menu_bars_autostart_once(self):
+        self.pair()
+        bridge = FakeBridge(self.base)
+        auto = FakeAutostart(bridge)
+        self.assertEqual(away_menu.start_phone_mode(bridge, auto, self.base), "")
+        self.assertEqual((auto.ticks, bridge.spawned, pc.read_away(self.base)["on"]), (1, True, True))
+
+    def test_turn_on_refused_starts_nothing(self):
+        bridge = FakeBridge(self.base)
+        auto = FakeAutostart(bridge)
+        self.assertIn("isn't paired", away_menu.start_phone_mode(bridge, auto, self.base))
+        self.assertEqual((auto.ticks, bridge.calls), (0, []))
+
+    def test_turn_on_without_the_menu_bar_starts_a_bridge_that_is_not_running(self):
+        self.pair()
+        bridge = FakeBridge(self.base)
+        away_menu.start_phone_mode(bridge, None, self.base)
+        self.assertEqual(bridge.calls, [("start", False)])
+        away_menu.start_phone_mode(bridge, None, self.base)          # already running: not again
+        self.assertEqual(len(bridge.calls), 1)
 
 
 if __name__ == "__main__":

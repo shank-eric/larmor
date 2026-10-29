@@ -63,6 +63,14 @@ def process_command(pid: int) -> str:
         return ""
 
 
+def process_exists(name: str) -> bool:
+    """Is any running process's command line naming this script (a bridge that is starting)?"""
+    try:
+        return subprocess.run(["pgrep", "-f", name], capture_output=True, timeout=3).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 class PhoneBridge:
     def __init__(self, base=None, script: Path = BRIDGE_SCRIPT):
         self.base = base
@@ -88,7 +96,19 @@ class PhoneBridge:
     def running(self) -> bool:
         return self.ours or port_answers(self.sink_port)
 
-    def start(self) -> None:
+    @property
+    def listening(self) -> bool:
+        """The sink port answers: a bridge process that has bound, not merely one that exists."""
+        return port_answers(self.sink_port)
+
+    @property
+    def starting(self) -> bool:
+        """A bridge process exists (ours, or one the menu bar just spawned) but isn't listening yet."""
+        return (self.ours or process_exists(self.script.name)) and not self.listening
+
+    def start(self, detach: bool = False) -> None:
+        """detach: its own session, so a short-lived caller (the board's voice_ctl) ending, or
+        being killed by its timeout, doesn't take the bridge with it."""
         if self.running:
             return
         self.home.mkdir(exist_ok=True)
@@ -98,7 +118,8 @@ class PhoneBridge:
         with open(self.home / "phone.log", "ab") as log:
             self.proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                          cwd=str(self.script.parent),
-                                         env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                                         env=dict(os.environ, PYTHONUNBUFFERED="1"),
+                                         start_new_session=detach)
 
     def stop(self) -> None:
         if self.ours:

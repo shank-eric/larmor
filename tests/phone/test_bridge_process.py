@@ -137,5 +137,23 @@ class PhoneBridgeTests(unittest.TestCase):
         self.assertEqual(phone_bridge.bridge_python(self.base, env=env), "/usr/bin/python3")
 
 
+class StartingTests(unittest.TestCase):
+    def test_a_process_that_does_not_exist_is_not_starting(self):
+        self.assertFalse(phone_bridge.process_exists("no-such-larmor-script-xyz.py"))
+
+    def test_a_running_process_naming_the_script_is_starting_until_it_listens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "larmor_phone_probe_xyz.py"
+            script.write_text("import time\ntime.sleep(30)\n")
+            pc.write_json(pc.config_path(tmp), {"sink_port": 1})
+            proc = subprocess.Popen([sys.executable, str(script)])
+            self.addCleanup(proc.kill)
+            bridge = phone_bridge.PhoneBridge(tmp, script=script)
+            end = time.time() + 5
+            while not bridge.starting and time.time() < end:
+                time.sleep(0.05)
+            self.assertEqual((bridge.starting, bridge.listening), (True, False))
+
+
 if __name__ == "__main__":
     unittest.main()

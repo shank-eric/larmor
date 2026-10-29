@@ -40,7 +40,7 @@ class MenuLayoutTests(unittest.TestCase):
                   for item in app.menu.values()]
         self.assertEqual(titles, [
             "Starting engine…",
-            "---", "Start voice in last session", "Start voice", "Pause voice", "Stop engine",
+            "---", "Start voice in last session", "Start voice", "Pause voice", "Stop voice", "Stop engine",
             "---", "Phone",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
@@ -50,7 +50,7 @@ class MenuLayoutTests(unittest.TestCase):
                      for item in phone.values()]
         self.assertEqual(subtitles, [
             "No phone paired", "Pair phone…", "Forget phones…",
-            "---", "Away: off", "Turn on phone mode", "Start phone bridge",
+            "---", "Away: off", "Turn on phone mode", "Stop phone bridge",
         ])
 
 
@@ -72,6 +72,58 @@ class MenuLayoutTests(unittest.TestCase):
         finally:
             vs.rows = saved_rows
         self.assertEqual(list(app.menu["Start voice"].keys()), ["No idle Claude Code session"])
+
+    def test_voice_items_follow_the_voice_state(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        shown = lambda: [not item._menuitem.isHidden() for item in (app.start_voice, app.pause, app.stop_voice)]
+        app.draw_voice_items(vs.voice_items({"on": False, "paused": False}))
+        self.assertEqual(shown(), [True, False, False])        # off: Start voice only
+        app.draw_voice_items(vs.voice_items({"on": True, "paused": False}))
+        self.assertEqual(shown(), [False, True, True])         # on: Pause and Stop, no Start
+        app.draw_voice_items(vs.voice_items({"on": True, "paused": True}))
+        self.assertEqual(shown(), [False, True, True])
+        app.draw_voice_items(vs.voice_items({"on": False, "paused": True}))   # a pause that outlived voice
+        self.assertEqual(shown(), [True, True, False])                       # Resume stays, no Stop
+
+    def test_a_refused_stop_is_posted_from_the_main_thread_not_the_worker(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        saved = vs.stop_voice
+        vs.stop_voice = lambda base=None: "Voice isn't on"
+        self.addCleanup(lambda: setattr(vs, "stop_voice", saved))
+        posted = []
+        app.notify = lambda title, why, data=None: posted.append((title, why))
+        app.on_stop_voice(app.stop_voice)
+        end = time.time() + 5
+        while app.stopping and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual((posted, app.notices), ([], [("Voice", "Voice isn't on")]))
+
+    def test_stop_phone_bridge_is_hidden_until_the_bridge_runs(self):
+        app = self.make_app()
+        app.hide(app.bridge_item, True)
+        self.assertTrue(app.bridge_item._menuitem.isHidden())
+        app.hide(app.bridge_item, False)
+        self.assertFalse(app.bridge_item._menuitem.isHidden())
+        self.assertEqual(app.bridge_item.title, "Stop phone bridge")
+
+    def test_stop_voice_runs_off_the_menu_thread_and_latches(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        calls, release = [], __import__("threading").Event()
+        saved = vs.stop_voice
+        vs.stop_voice = lambda base=None: (calls.append(base), release.wait(5), "")[2]
+        self.addCleanup(lambda: setattr(vs, "stop_voice", saved))
+        app.on_stop_voice(app.stop_voice)
+        app.on_stop_voice(app.stop_voice)                      # a second click while it waits
+        self.assertTrue(app.stopping)
+        release.set()
+        end = time.time() + 5
+        while app.stopping and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(app.stopping)
 
     def make_app(self):
         saved = (larmor_menubar.Engine.start, rumps.Timer)

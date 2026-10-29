@@ -39,7 +39,7 @@ def main() -> int:
     s = json.loads(open(SESSION).read())
     if s.get("on"):
         s["session_id"] = sid
-        tmp = SESSION + ".tmp"
+        tmp = "%s.%d.tmp" % (SESSION, os.getpid())     # not session.tmp: the menu's Stop voice writes here too
         with open(tmp, "w") as f:
             json.dump(s, f)
         os.replace(tmp, SESSION)

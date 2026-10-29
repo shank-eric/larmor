@@ -138,10 +138,13 @@ class App(rumps.App):
         self.start_rows = None                     # the last rows drawn, so the submenu is rebuilt only on change
         self.start_checked = 0.0
         self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
+        self.stop_voice = rumps.MenuItem("Stop voice", callback=self.on_stop_voice)
+        self.stopping = False                      # a Stop voice is in flight (it waits up to 3 s off this thread)
+        self.notices = []                          # (title, why) from worker threads, posted by refresh on the main thread
         self.bridge = PhoneBridge()
         self.away_autostart = AwayAutostart(self.bridge, log=self.log)
         self.pair_window = None                    # made on first use: it needs AppKit's UI
-        self.bridge_item = rumps.MenuItem("Start phone bridge", callback=self.on_bridge)
+        self.bridge_item = rumps.MenuItem(away_menu.STOP_BRIDGE_TITLE, callback=self.on_bridge)
         self.away_status = rumps.MenuItem("Away: off")
         self.away_toggle = rumps.MenuItem(away_menu.TURN_ON_TITLE, callback=self.on_away_toggle)
         self.phone_status = rumps.MenuItem("No phone paired")
@@ -151,7 +154,7 @@ class App(rumps.App):
                      self.away_status, self.away_toggle, self.bridge_item):
             self.phone_menu.add(rumps.separator if item is None else item)
         self.menu = [self.status,                                  # what Larmor is doing
-                     None, self.resume, self.start_voice, self.pause, self.toggle,   # voice
+                     None, self.resume, self.start_voice, self.pause, self.stop_voice, self.toggle,   # voice
                      None, self.phone_menu,                         # phone: pairing, Away, bridge
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
@@ -167,6 +170,8 @@ class App(rumps.App):
 
     def refresh(self, _=None):
         self.engine.tick()
+        while self.notices:
+            self.notify(*self.notices.pop(0))
         try:
             self.away_autostart.tick()
         except Exception as e:  # noqa: BLE001  (never take the menu bar down)
@@ -182,9 +187,14 @@ class App(rumps.App):
         self.status.title = describe(h, self.engine.wanted)
         if paused and st == "ready":
             self.status.title = "Voice paused — microphone released"
-        self.pause.title = "Resume voice" if paused else "Pause voice"
+        voice = voice_start.voice_state()
+        items = voice_start.voice_items(voice)
+        self.pause.title = items["pause_title"]
+        self.draw_voice_items(items)
+        if voice["on"]:
+            self.resume_row = None                 # its row is up to 4 s old: voice may have just come on
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
-        self.bridge_item.title = "Stop phone bridge" if bridge_running else "Start phone bridge"
+        self.hide(self.bridge_item, not bridge_running)
         self.away_status.title = away_menu.status_line(away, bridge_running)
         self.away_toggle.title = away_menu.toggle_title(away["on"])
         self.phone_status.title = phone_menu.status_line(phone_menu.is_paired(), bridge_running)
@@ -199,6 +209,18 @@ class App(rumps.App):
                 rumps.notification("Larmor", "Ready", "Voice mode is ready. Type /larmor in your agent.")
             except RuntimeError as e:                  # no Info.plist next to the venv's python
                 print(f"ready notification failed: {e}", file=sys.stderr, flush=True)
+
+    def hide(self, item, hidden: bool):
+        try:
+            item._menuitem.setHidden_(hidden)
+        except Exception as e:  # noqa: BLE001  (never take the menu bar down)
+            self.log("menu item hide failed:", e)
+
+    def draw_voice_items(self, items):
+        """Voice on: Pause (or Resume) and Stop voice, nothing to start. Voice off: the Start items."""
+        self.hide(self.start_voice, not items["start"])
+        self.hide(self.pause, not items["pause"])
+        self.hide(self.stop_voice, not items["stop"])
 
     def refresh_start_voice(self, ready: bool):
         """Redraws the Start voice rows (at most every 4 s: it reads the session files and asks
@@ -362,24 +384,37 @@ class App(rumps.App):
 
     def on_pause(self, _):
         """Takes effect within about 40 ms: the ear watches the file and stops or reopens the mic."""
-        if PAUSED.exists():
-            PAUSED.unlink(missing_ok=True)
-        else:
-            HOME.mkdir(exist_ok=True)
-            PAUSED.touch()
+        why = voice_start.set_paused(not PAUSED.exists(), HOME)
+        if why:
+            self.notify("Voice", why)
         self.refresh()
 
+    def on_stop_voice(self, _):
+        """Ends voice mode in whichever session holds it, like the agent's end_voice: the Stop hook
+        lets its turn end, its server lets go of the mic and tells it. Waits up to 3 s for the
+        ear to go, so it runs off the menu thread. Phone mode is left as it is, as end_voice does."""
+        if self.stopping:
+            return
+        self.stopping = True
+
+        def work():
+            try:
+                why = voice_start.stop_voice(HOME)
+                if why:
+                    self.notices.append(("Voice", why))
+            except Exception as e:  # noqa: BLE001
+                self.log("stop voice failed:", e)
+            finally:
+                self.stopping = False
+                self.start_checked = 0
+
+        threading.Thread(target=work, daemon=True).start()
+
     def on_bridge(self, _):
-        """Starts or stops larmor_phone.py, the bridge the phone page talks to. It is not
-        restarted if it exits, and not started at login."""
-        if self.bridge.running:
-            self.bridge.stop()
-        else:
-            verdict = self.bridge.firewall()
-            if not verdict.ok:                         # it would start, and no phone could reach it
-                rumps.alert("The phone can't reach Larmor", verdict.message)
-                return
-            self.bridge.start()
+        """Stop phone bridge (shown only while it runs). Phone mode on ends first, as the phone's
+        "I'm back" does, so replies are back on the Mac before the phone's socket drops. Starting
+        the bridge is Turn on phone mode (or Pair phone), not a separate item."""
+        away_menu.stop_bridge(self.bridge)
         self.refresh()
 
     def on_away_toggle(self, _):
@@ -389,7 +424,7 @@ class App(rumps.App):
         if phone_contracts.read_away()["on"]:
             away_menu.end_away()
         else:
-            why = away_menu.start_away()
+            why = away_menu.start_phone_mode(self.bridge, self.away_autostart)
             if why:
                 rumps.alert("Phone mode didn't start", why)
         self.refresh()

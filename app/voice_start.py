@@ -13,6 +13,7 @@ the claim hook); a click on a busy last session waits for it to go idle (Pending
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -122,6 +123,131 @@ def voice_state(base: Optional[Path] = None, now: Optional[float] = None) -> Dic
         return {"on": False, "session_id": None, "paused": False}
     held = bool(data.get("on")) and _alive(data.get("owner"))
     return {"on": held, "session_id": data.get("session_id"), "paused": (home_dir / "paused").exists()}
+
+
+def voice_items(voice: Dict[str, Any]) -> Dict[str, Any]:
+    """Which voice rows the menu shows. Voice off: the Start rows. Voice on: Pause (Resume
+    while paused) and Stop voice, and no Start rows, since there is nothing to start."""
+    on = bool(voice.get("on"))
+    paused = bool(voice.get("paused"))
+    # A pause that outlived voice (an old server's end_voice leaves the file) keeps its Resume row,
+    # so the icon and status line that read "paused" can be cleared.
+    return {"start": not on, "pause": on or paused, "stop": on,
+            "pause_title": "Resume voice" if voice.get("paused") else "Pause voice"}
+
+
+def set_paused(paused: bool, base: Optional[Path] = None) -> str:
+    """Pause or resume voice: the file the ear, server and Stop hook watch. "" when done, else
+    why not (nothing to pause while voice is off)."""
+    home_dir = base or home()
+    flag = home_dir / "paused"
+    if not paused:
+        try:
+            flag.unlink()
+        except OSError:
+            pass
+        return ""
+    if not voice_state(home_dir)["on"]:
+        return "Voice isn't on"
+    home_dir.mkdir(exist_ok=True)
+    flag.touch()
+    return ""
+
+
+def _command_of(pid) -> str:
+    return (_run(["ps", "-p", str(int(pid)), "-o", "command="]) or "").strip()
+
+
+def _ppid_of(pid) -> Optional[int]:
+    out = (_run(["ps", "-p", str(int(pid)), "-o", "ppid="]) or "").strip()
+    return int(out) if out.isdigit() else None
+
+
+def stop_voice(base: Optional[Path] = None, now: Optional[float] = None, command_of=None,
+               ppid_of=None, kill=None, grace_s: float = 3.0, sleep=time.sleep) -> str:
+    """The menu's Stop voice. The menu can't call end_voice (it is a tool in the owning session's
+    server), so it writes what end_voice writes, with the owner and session kept and
+    stopped_by "menu": the Stop hook lets the turn end, and that server (which owns the ear)
+    sees the marker and shuts the ear down and tells the agent. It clears paused last, once the
+    ear is gone (the ear reopens the mic the moment the file goes).
+
+    For a session whose server predates the marker, the ear is still up after grace_s seconds.
+    Then it ends the ear itself, but only the one in ear.json that is larmor_ear.py AND is a
+    child of the stopped session's server (the owner pid). Never the engine, never another
+    session's ear. Blocks up to grace_s, so the menu calls it off its UI thread. Returns ""
+    when voice was stopped, or why not."""
+    home_dir = base or home()
+    try:
+        data = json.loads((home_dir / "session").read_text())
+    except (OSError, ValueError):
+        return "Voice isn't on"
+    if not data.get("on") or not _alive(data.get("owner")):
+        return "Voice isn't on"
+    stopped = {"on": False, "since": time.time() if now is None else now, "stopped_by": "menu"}
+    for key in ("owner", "session_id"):
+        if data.get(key) is not None:
+            stopped[key] = data[key]
+    _write_session(home_dir, stopped)
+    end = time.time() + grace_s
+    while time.time() < end and _ear_pid(home_dir) is not None:
+        sleep(0.25)
+    # The server's _touch (every listen and speak) rewrites the whole file, so a Stop that landed
+    # between its read and its write can be undone. Put the marker back before going further.
+    again = _read_session(home_dir)
+    if again.get("on") and again.get("owner") == data.get("owner"):
+        stopped["since"] = time.time() if now is None else now
+        _write_session(home_dir, stopped)
+    sent = _end_ear_of(data.get("owner"), home_dir, command_of or _command_of,
+                       ppid_of or _ppid_of, kill or os.kill)
+    for _ in range(10 if sent else 0):             # up to 1 s for the ear to go before the mic may reopen
+        if _ear_pid(home_dir) is None:
+            break
+        sleep(0.1)
+    try:
+        (home_dir / "paused").unlink()
+    except OSError:
+        pass
+    return ""
+
+
+def _read_session(home_dir: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads((home_dir / "session").read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_session(home_dir: Path, data: Dict[str, Any]) -> None:
+    """Atomic, under a temp name of our own: the claim hook and the server write this file too."""
+    tmp = home_dir / ("session.%d.%d.tmp" % (os.getpid(), time.monotonic_ns()))
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, home_dir / "session")
+
+
+def _ear_pid(home_dir: Path) -> Optional[int]:
+    """The pid in ear.json while that process is running, else None."""
+    try:
+        pid = int(json.loads((home_dir / "ear.json").read_text())["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return pid if _alive(pid) else None
+
+
+def _end_ear_of(owner, home_dir: Path, command_of, ppid_of, kill) -> bool:
+    """SIGTERM the ear in ear.json when it is larmor_ear.py and a child of owner. True if sent."""
+    try:
+        pid = int(json.loads((home_dir / "ear.json").read_text())["pid"])
+        owner = int(owner)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if "larmor_ear.py" not in command_of(pid) or ppid_of(pid) != owner:
+        return False
+    try:
+        kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    return True
 
 
 def last_voice(base: Optional[Path] = None) -> Optional[Dict[str, Any]]:

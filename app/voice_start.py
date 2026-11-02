@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -175,6 +176,16 @@ def tab_for_tty(it2: str, tty: str) -> Optional[str]:
         if isinstance(tab, dict) and tab.get("id") and tty and tty_name(tab.get("tty")) == tty:
             return tab["id"]
     return None
+
+
+def engine_ready(port: Optional[int] = None) -> bool:
+    """True when the engine's /health says ready (the menu bar's check, for callers without the menu bar)."""
+    port = port or int(os.environ.get("LARMOR_ENGINE_PORT", "8160"))
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=1) as r:
+            return json.load(r).get("state") == "ready"
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def voice_state(base: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:

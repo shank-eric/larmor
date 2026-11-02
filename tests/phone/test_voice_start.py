@@ -526,5 +526,10 @@ class ClaimHookTests(Env):
         self.assertFalse((home / "last-voice.json").exists())
 
 
+class EngineReadyTests(unittest.TestCase):
+    def test_a_port_nothing_listens_on_is_not_ready(self):
+        self.assertFalse(vs.engine_ready(port=9))
+
+
 if __name__ == "__main__":
     unittest.main()

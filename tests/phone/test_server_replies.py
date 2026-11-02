@@ -431,5 +431,55 @@ class MenuStopTests(unittest.TestCase):
         self.assertFalse(self.proc.stopped)
 
 
+@unittest.skipIf(srv is None, SKIP)
+class PauseIdleTests(unittest.TestCase):
+    """A paused session is quiet by design: the idle watch must not end voice (which removes the
+    pause) however long the pause lasts, and the resume gets a fresh clock."""
+
+    def setUp(self):
+        saved = dict(srv._calls)
+        self.addCleanup(lambda: srv._calls.update(saved))
+        self.addCleanup(lambda: srv.PAUSED.unlink(missing_ok=True))
+        srv.PAUSED.unlink(missing_ok=True)
+        srv._calls.update(in_flight=0, last=time.time() - 2 * srv.IDLE_OFF_S, heard=time.time() - 2 * srv.SILENCE_OFF_S)
+
+    def test_quiet_past_the_limit_ends_voice_when_not_paused(self):
+        self.assertTrue(srv._idle_due())
+
+    def test_a_pause_is_not_idleness_and_restarts_the_clocks(self):
+        srv.PAUSED.touch()
+        self.assertFalse(srv._idle_due())
+        self.assertLess(time.time() - srv._calls["last"], 5)
+        self.assertLess(time.time() - srv._calls["heard"], 5)
+        srv.PAUSED.unlink()
+        self.assertFalse(srv._idle_due())                       # resumed: a fresh IDLE_OFF_S, not an instant off
+        srv._calls["last"] -= srv.IDLE_OFF_S + 1
+        self.assertTrue(srv._idle_due())
+
+    def test_a_call_in_flight_is_never_idle(self):
+        srv._calls["in_flight"] = 1
+        self.assertFalse(srv._idle_due())
+
+    def test_clearing_a_pause_says_which_path_did_it(self):
+        srv.PAUSED.touch()
+        with mock.patch.object(srv, "_metric") as metric:
+            srv._clear_pause("start_voice")
+            srv._clear_pause("start_voice")                      # nothing left to clear: no second line
+        metric.assert_called_once_with("pause_cleared", by="start_voice")
+        self.assertFalse(srv.PAUSED.exists())
+
+    def test_menu_stop_and_idle_auto_off_are_told_apart(self):
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+        for why, want in (("idle", "auto_off"), (None, "menu_stop")):
+            srv.PAUSED.touch()
+            with mock.patch.object(srv, "_metric") as metric, mock.patch.object(srv, "_stop_ear"):
+                if why:
+                    srv._auto_off(why)
+                else:
+                    srv._auto_off("the user stopped voice from the menu", "menu_stop")
+            self.assertIn(mock.call("pause_cleared", by=want), metric.call_args_list)
+            pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+
+
 if __name__ == "__main__":
     unittest.main()

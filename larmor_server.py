@@ -346,11 +346,19 @@ def _stop_ear() -> None:
     _ear["proc"] = None
 
 
-def _auto_off(why: str) -> None:
+def _clear_pause(by: str) -> None:
+    """Remove the user's pause, and say in metrics.jsonl which path did it (a pause that
+    vanishes while the user is away from the desk needs a name to chase)."""
+    if PAUSED.exists():
+        PAUSED.unlink(missing_ok=True)
+        _metric("pause_cleared", by=by)
+
+
+def _auto_off(why: str, pause_by: str = "auto_off") -> None:
     """end_voice() on the agent's behalf; only flips the session if it's still ours."""
     if _read_session().get("owner") == OWNER:
         SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
-        PAUSED.unlink(missing_ok=True)           # a pause belongs to the voice that ended
+        _clear_pause(pause_by)                   # a pause belongs to the voice that ended
     _stop_ear()
     _calls["off_why"] = why
     _metric("voice_auto_off", why=why)
@@ -367,7 +375,7 @@ def _check_menu_stop() -> bool:
     """Honour the menu's Stop voice: let go of the mic and tell the agent (once)."""
     if _calls["off_why"] or not _menu_stopped():
         return False
-    _auto_off("the user stopped voice from the menu")
+    _auto_off("the user stopped voice from the menu", "menu_stop")
     return True
 
 
@@ -384,14 +392,25 @@ def _stopped_from_menu_or_off() -> bool:
     return bool(_calls["off_why"]) and not _ear_alive()
 
 
+def _idle_due() -> bool:
+    """True when the idle watch should end voice now. A pause is not idleness: the ear has let go
+    of the mic, and the agent is expected to be quiet (text replies, then an ended turn, which the
+    Stop hook allows while paused). So a pause restarts both clocks, and voice gets a fresh
+    IDLE_OFF_S and SILENCE_OFF_S after the resume. Ending voice here would also remove the pause."""
+    with _calls_lock:
+        now = time.time()
+        if _paused():
+            _calls["last"] = _calls["heard"] = now
+            return False
+        return _calls["in_flight"] == 0 and now - _calls["last"] > IDLE_OFF_S
+
+
 def _idle_watch() -> None:
     while _ear_alive():
         time.sleep(min(1.0, IDLE_OFF_S / 4))
         if _check_menu_stop():
             return
-        with _calls_lock:
-            idle = _calls["in_flight"] == 0 and time.time() - _calls["last"] > IDLE_OFF_S
-        if idle and _ear_alive():
+        if _idle_due() and _ear_alive():
             _auto_off(f"there was no speak() or listen() call for {int(IDLE_OFF_S // 60)} minutes")
             return
 
@@ -540,7 +559,7 @@ def start_voice() -> str:
         return (f"another agent is actively in voice mode (last heard {idle}s ago). "
                 f"End voice mode there first, or if that session is gone, wait "
                 f"{int(LEASE_S)}s and try again.")
-    PAUSED.unlink(missing_ok=True)               # asking to talk ends a pause
+    _clear_pause("start_voice")                  # asking to talk ends a pause
     try:
         st = requests.get(f"{ENGINE}/health", timeout=2).json().get("state")
         if st in ("unloaded", "loading"):
@@ -585,7 +604,7 @@ def end_voice() -> str:
     """Leave voice mode. Call when the user says stop / that's all / exit voice."""
     _wait_quiet(10)
     SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
-    PAUSED.unlink(missing_ok=True)               # so the menu doesn't keep saying "paused"
+    _clear_pause("end_voice")                    # so the menu doesn't keep saying "paused"
     _stop_ear()
     _calls["off_why"] = None
     _metric("voice_end")

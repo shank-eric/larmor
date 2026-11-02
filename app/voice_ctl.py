@@ -70,7 +70,7 @@ def run(command: str, base=None, bridge=None, sleep=time.sleep) -> dict:
     if command == "pause":
         why = voice_start.set_paused(True, base)
     elif command == "resume":
-        why = voice_start.set_paused(False, base)
+        why = voice_start.set_paused(False, base, by="voice_ctl")
     elif command == "stop":
         why = voice_start.stop_voice(base)
     elif command == "phone-on":

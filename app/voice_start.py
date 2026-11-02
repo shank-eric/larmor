@@ -6,7 +6,11 @@ Diff types into a tab. The tab is found from the session's tty (never from a nam
 is fixed here, and a session that is busy mid-turn is refused, because the line would queue
 or land in a permission prompt.
 
-Sessions come from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, name, status). The
+Sessions come from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, name, status). Claude Code
+reports "shell" for an idle session with a background shell running, and can stay "busy" for one that has
+finished its turn while background agents run. Neither is mid-turn: "shell" counts as
+idle, and a busy status is checked against the session's transcript (a turn that has written its
+turn_duration record is over: turn_ended). The
 menu's first item is "Start voice in <last session>" (~/.larmor/last-voice.json, written by
 the claim hook); a click on a busy last session waits for it to go idle (Pending). Stdlib only, so it runs on either Python.
 """
@@ -68,7 +72,9 @@ def tty_name(tty: Any) -> str:
 
 
 def live_sessions(directory: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Interactive sessions whose pid is running, newest activity first."""
+    """Interactive sessions whose pid is running, newest activity first. A session Claude Code
+    calls "shell" (idle, a background shell running), or busy only because background agents run
+    with its turn finished, is listed as idle."""
     found = []
     for path in (directory or claude_dir()).glob("*.json"):
         try:
@@ -77,10 +83,70 @@ def live_sessions(directory: Optional[Path] = None) -> List[Dict[str, Any]]:
             continue
         if data.get("kind") != "interactive" or not _alive(data.get("pid")):
             continue
+        status = data.get("status")
+        if status == "shell":
+            status = "idle"        # at its prompt, with a background shell still running
+        elif status == "busy" and turn_ended(data.get("sessionId"), (directory or claude_dir()).parent / "projects"):
+            status = "idle"        # between turns, with background agents still running
         found.append({"pid": data["pid"], "id": data.get("sessionId"), "cwd": data.get("cwd") or "",
                       "name": data.get("name") or Path(data.get("cwd") or "?").name,
-                      "status": data.get("status"), "updated": data.get("updatedAt") or 0})
+                      "status": status, "updated": data.get("updatedAt") or 0})
     return sorted(found, key=lambda s: -s["updated"])
+
+
+# System records that can follow a finished turn without starting another.
+_AFTER_TURN = {"away_summary", "informational", "local_command", "compact_boundary"}
+_TAIL_START = 64 * 1024
+_TAIL_MAX = 4 * 1024 * 1024
+
+
+def transcript_path(session_id: Any, projects: Optional[Path] = None) -> Optional[Path]:
+    """~/.claude/projects/<folder>/<session id>.jsonl, or None."""
+    sid = str(session_id or "")
+    if not sid or "/" in sid or sid.startswith("."):
+        return None
+    for found in (projects or claude_dir().parent / "projects").glob("*/%s.jsonl" % sid):
+        return found
+    return None
+
+
+def turn_ended(session_id: Any, projects: Optional[Path] = None) -> bool:
+    """True when the session's transcript ends in a finished turn: the last turn record is the
+    system turn_duration one Claude Code writes when a turn ends. Anything after it (a prompt, a
+    background agent's report, tool use) means a turn is running. False when it can't tell
+    (no transcript, unreadable, no real record yet), so the caller keeps trusting the status."""
+    path = transcript_path(session_id, projects)
+    if not path:
+        return False
+    try:
+        with open(str(path), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            want = _TAIL_START
+            while True:
+                start = max(0, size - want)
+                f.seek(start)
+                lines = f.read(size - start).split(b"\n")
+                if start:
+                    lines = lines[1:]                  # the first line may be cut in half
+                for raw in reversed(lines):
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    kind = rec.get("type") if isinstance(rec, dict) else None
+                    if kind not in ("user", "assistant", "system"):
+                        continue                       # book-keeping records of every other kind
+                    if kind == "system":
+                        if rec.get("subtype") == "turn_duration":
+                            return True
+                        if rec.get("subtype") in _AFTER_TURN:
+                            continue
+                    return False                       # a user or assistant record, or a hook summary
+                if start == 0 or want >= _TAIL_MAX:
+                    return False
+                want *= 4
+    except OSError:
+        return False
 
 
 def find_it2(env=None) -> Optional[str]:
@@ -136,16 +202,28 @@ def voice_items(voice: Dict[str, Any]) -> Dict[str, Any]:
             "pause_title": "Resume voice" if voice.get("paused") else "Pause voice"}
 
 
-def set_paused(paused: bool, base: Optional[Path] = None) -> str:
+def clear_pause(home_dir: Path, by: str) -> bool:
+    """Remove the pause flag and, when this call removed it, log pause_cleared with `by` to
+    metrics.jsonl (the server's _clear_pause and the phone's do the same, each with its own `by`)."""
+    try:
+        (home_dir / "paused").unlink()
+    except OSError:
+        return False
+    try:
+        with open(str(home_dir / "metrics.jsonl"), "a") as f:
+            f.write(json.dumps({"kind": "pause_cleared", "by": by, "wall": time.time()}) + "\n")
+    except OSError:
+        pass
+    return True
+
+
+def set_paused(paused: bool, base: Optional[Path] = None, by: str = "menu_resume") -> str:
     """Pause or resume voice: the file the ear, server and Stop hook watch. "" when done, else
-    why not (nothing to pause while voice is off)."""
+    why not (nothing to pause while voice is off). `by` names the caller in the pause_cleared log."""
     home_dir = base or home()
     flag = home_dir / "paused"
     if not paused:
-        try:
-            flag.unlink()
-        except OSError:
-            pass
+        clear_pause(home_dir, by)
         return ""
     if not voice_state(home_dir)["on"]:
         return "Voice isn't on"
@@ -203,10 +281,7 @@ def stop_voice(base: Optional[Path] = None, now: Optional[float] = None, command
         if _ear_pid(home_dir) is None:
             break
         sleep(0.1)
-    try:
-        (home_dir / "paused").unlink()
-    except OSError:
-        pass
+    clear_pause(home_dir, "menu_stop")
     return ""
 
 

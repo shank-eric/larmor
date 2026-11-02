@@ -358,10 +358,7 @@ async def handle_pause(conn: Any, msg: Dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     else:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        pc.clear_pause(conn.base, "phone")
     await _push_state(conn.app)
 
 

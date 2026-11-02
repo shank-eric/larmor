@@ -363,6 +363,20 @@ def paused_path(base: Optional[Any] = None) -> Path:
     return home(base) / "paused"
 
 
+def clear_pause(base: Optional[Any] = None, by: str = "phone") -> bool:
+    """Remove the pause flag; when this call removed it, log pause_cleared with `by` to metrics.jsonl."""
+    try:
+        paused_path(base).unlink()
+    except OSError:
+        return False
+    try:
+        with open(str(home(base) / "metrics.jsonl"), "a") as f:
+            f.write(json.dumps({"kind": "pause_cleared", "by": by, "wall": time.time()}) + "\n")
+    except OSError:
+        pass
+    return True
+
+
 def spoken_log_path(base: Optional[Any] = None) -> Path:
     return home(base) / "spoken.jsonl"
 

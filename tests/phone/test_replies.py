@@ -353,6 +353,8 @@ class ControlTests(RepliesBase):
         while msg["paused"]:
             msg = await self.expect(ws, pc.S_STATE, skip=())
         self.assertFalse(pc.paused_path(self.base).exists())
+        logged = [json.loads(line) for line in (Path(self.base) / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["kind"], r["by"]) for r in logged], [("pause_cleared", "phone")])
 
     async def test_stop_flushes_the_phone_and_tells_the_ear(self):
         bodies = []

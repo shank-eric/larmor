@@ -83,6 +83,23 @@ class SetPausedTests(Env):
         self.assertFalse((self.home / "paused").exists())
         self.assertEqual(vs.set_paused(False, self.home), "")     # safe twice
 
+    def pause_log(self):
+        path = self.home / "metrics.jsonl"
+        return [(r["kind"], r["by"]) for r in map(json.loads, path.read_text().splitlines())] if path.exists() else []
+
+    def test_each_clear_logs_its_own_path_and_a_missing_flag_logs_nothing(self):
+        (self.home / "session").write_text(json.dumps({"on": True, "owner": os.getpid()}))
+        vs.set_paused(False, self.home)                           # no flag: nothing to clear
+        self.assertEqual(self.pause_log(), [])
+        for by_arg, want in (({}, "menu_resume"), ({"by": "voice_ctl"}, "voice_ctl")):
+            vs.set_paused(True, self.home)
+            vs.set_paused(False, self.home, **by_arg)
+            self.assertEqual(self.pause_log()[-1], ("pause_cleared", want))
+        (self.home / "paused").touch()
+        vs.stop_voice(self.home, grace_s=0)
+        self.assertEqual(self.pause_log()[-1], ("pause_cleared", "menu_stop"))
+        self.assertEqual(len(self.pause_log()), 3)
+
 
 class StopVoiceTests(Env):
     """The menu's Stop voice: the session file it writes, and the guard on ending the ear."""
@@ -204,6 +221,75 @@ class ListingTests(Env):
         proc.wait()
         self.put(pid=proc.pid, sid="gone")
         self.assertEqual(vs.live_sessions(self.dir), [])
+
+
+class BackgroundWorkTests(Env):
+    """Claude Code's registry says "shell" (idle, a background shell running) or "busy" (turn over,
+    background agents running) for sessions that are at their prompt."""
+
+    def setUp(self):
+        super().setUp()
+        self.projects = Path(self.tmp.name) / "projects"      # a sibling of sessions, as under ~/.claude
+        (self.projects / "-x").mkdir(parents=True)
+
+    def transcript(self, sid, *records, raw=""):
+        lines = [json.dumps(r) for r in records]
+        (self.projects / "-x" / ("%s.jsonl" % sid)).write_text("\n".join(lines) + "\n" + raw)
+
+    def status_of(self, sid="a"):
+        return next(s["status"] for s in vs.live_sessions(self.dir) if s["id"] == sid)
+
+    DONE = [{"type": "user"}, {"type": "assistant"}, {"type": "system", "subtype": "stop_hook_summary"},
+            {"type": "system", "subtype": "turn_duration"}]
+
+    def test_shell_is_idle(self):
+        self.put(pid=os.getpid(), sid="a", status="shell")
+        self.assertEqual(self.status_of(), "idle")
+
+    def test_busy_with_a_finished_turn_is_idle(self):
+        self.put(pid=os.getpid(), sid="a", status="busy")
+        self.transcript("a", *self.DONE, {"type": "system", "subtype": "away_summary"},
+                        {"type": "api-request"}, {"type": "artifact-comment-monitor"})
+        self.assertEqual(self.status_of(), "idle")
+
+    def test_busy_with_a_turn_running_stays_busy(self):
+        self.put(pid=os.getpid(), sid="a", status="busy")
+        for tail in ([{"type": "user"}],                                          # a prompt, or an agent's report
+                     [{"type": "assistant"}, {"type": "attachment"}],             # mid-turn
+                     [{"type": "system", "subtype": "stop_hook_summary"}]):      # turn ending, no duration yet
+            self.transcript("a", *self.DONE, *tail)
+            self.assertEqual(self.status_of(), "busy", tail)
+
+    def test_busy_stays_busy_when_the_transcript_cannot_say(self):
+        self.put(pid=os.getpid(), sid="a", status="busy")
+        self.assertEqual(self.status_of(), "busy")                                # no transcript
+        self.transcript("a")
+        self.assertEqual(self.status_of(), "busy")                                # empty
+        self.transcript("a", {"type": "mode"}, {"type": "last-prompt"})
+        self.assertEqual(self.status_of(), "busy")                                # book-keeping only
+
+    def test_waiting_for_a_dialog_is_not_made_idle(self):
+        self.put(pid=os.getpid(), sid="a", status="waiting")
+        self.transcript("a", *self.DONE)
+        self.assertEqual(self.status_of(), "waiting")
+
+    def test_a_long_last_record_and_a_torn_first_line_are_read(self):
+        self.put(pid=os.getpid(), sid="a", status="busy")
+        big = {"type": "user", "message": {"content": "x" * 300000}}
+        self.transcript("a", big, *self.DONE, {"type": "api-request", "pad": "y" * 200000})
+        self.assertEqual(self.status_of(), "idle")                                # found past the 64 KB first read
+        self.transcript("a", *self.DONE, big)
+        self.assertEqual(self.status_of(), "busy")                                # the big record is the last one
+
+    def test_a_session_id_cannot_climb_out_of_the_projects_folder(self):
+        self.assertFalse(vs.turn_ended("../x", self.projects))
+        self.assertFalse(vs.turn_ended("", self.projects))
+
+    def test_start_in_types_into_a_shell_session(self):
+        self.put(pid=os.getpid(), sid="a", status="shell", name="alpha")
+        it2, log = self.fake_it2([{"id": "T1", "tty": "/dev/ttys004"}])
+        self.assertIsNone(vs.start_in({"id": "a"}, it2, self.dir, tty_of=lambda pid: "ttys004"))
+        self.assertIn("session run /larmor --session T1", log.read_text())
 
 
 class RowsTests(unittest.TestCase):

@@ -22,12 +22,20 @@ git -C "$R" worktree add -q -b old "$W/old" HEAD~1 2>/dev/null || git -C "$R" wo
 echo q >"$W/old/q"; git -C "$W/old" add .; git -C "$W/old" commit -qm q
 "$S" old >/dev/null 2>&1 && fail "non-ff accepted"
 # ignored real file refused, showUntrackedFiles=no cannot hide strays, broken git status keeps the worktree
-echo '*.log' >"$R/.gitignore"; git -C "$R" add .gitignore; git -C "$R" commit -qm ign
-mk ign; echo k >"$W/ign/a.log"
-out="$("$S" ign)"; echo "$out" | grep -q "a.log" && [ -e "$W/ign" ] || fail "ignored: $out"
+echo '*.pem' >"$R/.gitignore"; git -C "$R" add .gitignore; git -C "$R" commit -qm ign
+mk ign; echo k >"$W/ign/a.pem"
+out="$("$S" ign)"; echo "$out" | grep -q "a.pem" && [ -e "$W/ign" ] || fail "ignored: $out"
 mk hid; echo x >"$W/hid/secret"; git -C "$R" config status.showUntrackedFiles no
 out="$("$S" hid)"; git -C "$R" config --unset status.showUntrackedFiles
 echo "$out" | grep -q "secret" && [ -e "$W/hid" ] || fail "showUntracked: $out"
 mk brk; echo "gitdir: /nonexistent" >"$W/brk/.git"
 out="$("$S" brk 2>&1 || true)"; [ -e "$W/brk" ] || fail "broken removed: $out"
+# regenerable ignored paths are allowed, .env still blocks
+printf '%s\n' node_modules dist build '.venv*' __pycache__ '*.log' .yarn/cache .husky/_ .env >"$R/.gitignore"; git -C "$R" add .gitignore; git -C "$R" commit -qm ign2
+mk regen
+mkdir -p "$W/regen/node_modules/x" "$W/regen/pkg/node_modules/y" "$W/regen/dist" "$W/regen/.venv-app" "$W/regen/pkg/__pycache__"
+for f in node_modules/x/i pkg/node_modules/y/i dist/o .venv-app/p pkg/__pycache__/c run.log; do echo 1 >"$W/regen/$f"; done
+out="$("$S" regen)"; echo "$out" | grep -q "removed worktree $W/regen" || fail "regen: $out"
+mk envf; mkdir "$W/envf/node_modules"; echo 1 >"$W/envf/node_modules/i"; echo S=1 >"$W/envf/.env"
+out="$("$S" envf)"; echo "$out" | grep -q "\.env" && [ -e "$W/envf" ] || fail "env: $out"
 echo "go-live self-test: ok"

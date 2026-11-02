@@ -5,14 +5,26 @@
 #   scripts/go-live.sh <branch>
 #
 # The main checkout must be on phone/live and clean. The worktree under ../larmor-worktrees/<branch> is removed
-# only when the branch is an ancestor of phone/live afterwards. Untracked symlinks are forced past. Any other
-# untracked or modified file keeps the worktree, and the output says so.
+# only when the branch is an ancestor of phone/live afterwards. Untracked symlinks and regenerable ignored paths
+# (node_modules, dist, build, .venv*, __pycache__, *.log, .yarn/cache) are forced past. Any other untracked, ignored or modified file keeps the worktree, and the output says so.
 set -euo pipefail
 
 MAIN="${LARMOR_MAIN:-$HOME/Development/SideProjects/larmor}"
 LIVE=phone/live
 
 die() { echo "go-live: $*" >&2; exit 1; }
+
+# Ignored paths that an install or build recreates. Anything else ignored (.env, *.pem, ...) blocks removal.
+_regenerable() {
+  case "$1" in
+    node_modules | node_modules/* | */node_modules | */node_modules/*) return 0 ;;
+    .yarn/cache | .yarn/cache/* | .yarn/install-state.gz | .husky/_ | .husky/_/*) return 0 ;;
+    dist | dist/* | */dist | */dist/* | build | build/* | */build | */build/*) return 0 ;;
+    .venv* | */.venv* | __pycache__ | */__pycache__ | */__pycache__/*) return 0 ;;
+    *.log) return 0 ;;
+  esac
+  return 1
+}
 
 # cleanup_landed_worktree <repo> <worktrees-dir> <branch> <landed-into-ref>
 cleanup_landed_worktree() {
@@ -39,14 +51,17 @@ cleanup_landed_worktree() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     p="${line:3}"
-    case "${line:0:2}" in "??" | "!!") [ -L "$wt/${p%/}" ] && continue ;; esac
+    case "${line:0:2}" in
+      "??") [ -L "$wt/${p%/}" ] && continue ;;
+      "!!") _regenerable "${p%/}" && continue ;;
+    esac
     dirt="$dirt
   $line"
   done <<EOS
 $out
 EOS
   if [ -n "$dirt" ]; then
-    echo "go-live: worktree $wt kept: it has changes besides untracked or ignored symlinks:$dirt"
+    echo "go-live: worktree $wt kept: it has changes besides untracked symlinks and regenerable ignored paths:$dirt"
     return 0
   fi
   if git -C "$repo" worktree remove --force "$wt" 2>/dev/null; then

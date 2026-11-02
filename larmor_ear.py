@@ -102,6 +102,20 @@ def done_threshold(silent_s: float) -> float:
     return DONE_P
 
 
+def other_run_counts(other_s: float, pc, floor_s: float, judged: bool = False) -> bool:
+    """Does a run of other voices (other_s long, floor_s the shortest that counts) count as a pause,
+    to end the turn on or to release a held reply? `pc`: Smart Turn's last P(done) on the user's own
+    words in this run, None before it has judged. Not while it says they stop mid-sentence, short of
+    MAX_OTHER_S. `judged`: the user has spoken in this segment and Smart Turn will judge the run, so
+    a run it hasn't judged yet (pc None) waits for it, also short of MAX_OTHER_S. Without user words
+    (TV alone, or nothing judging) it counts at the floor as before."""
+    if other_s < floor_s:
+        return False
+    if other_s >= MAX_OTHER_S:
+        return True
+    return pc >= OTHER_MID_P if pc is not None else not judged
+
+
 TRAILING = set("""uh um umm hmm er ah and or but so the a an of to with for like because
 that which who is are was were if then in on at as my our your their this these we i
 you it its from about into than also just very really actually basically""".split())
@@ -112,6 +126,14 @@ def ends_mid_thought(text: str) -> bool:
     return bool(words) and (words[-1] in TRAILING or text.rstrip().endswith((",", "-", "…")))
 RECHECK_EVERY_S = 0.40
 MAX_PAUSE_S = 2.5
+# A run of other voices (speaker windows) counts as a pause, so a TV that never goes quiet can't hold
+# a turn open. But the same windows score the user's own voice as "other" whenever it dips under the
+# threshold or lands in a cluster closer to the other print, and that run then ended his turn (and
+# let a queued reply start) in the middle of a sentence. Smart Turn already judges the user's own
+# words during the run (kept_audio): while it says they stop mid-sentence (under OTHER_MID_P), the
+# run neither ends the turn at MAX_PAUSE_S nor releases a held reply, until MAX_OTHER_S.
+OTHER_MID_P = 0.20
+MAX_OTHER_S = 8.0
 # Barge-in is two-stage. Stopping for good on any 0.25 s of voice meant a "mm-hmm",
 # a "sorry" or someone else in the room cut the agent off. So 0.25 s of voice only
 # PAUSES playback, which still feels instant; the stop is committed when the user
@@ -127,7 +149,7 @@ PROBE_AFTER_S = 0.30              # a paused blip that's gone quiet this long ge
 REWIND_S = 0.30                   # resume a little before the pause point
 # A queued line waits to start while the user's Mac-mic segment is open (UserVoice), at most
 # this long, so a TV that never pauses can't hold a line forever. Once per segment.
-HOLD_MAX_S = 8.0
+HOLD_MAX_S = 20.0
 BACKCHANNEL = {"mm", "mmm", "hmm", "mhm", "mm-hmm", "mmhmm", "uh-huh", "uh", "um", "yeah", "yes",
                "yep", "ok", "okay", "right", "sure", "cool", "nice", "got it", "i see", "sorry",
                "ah", "oh", "huh", "hm", "aha", "great", "alright", "all right"}
@@ -1307,6 +1329,7 @@ def main():
     t_speech = 0.0                     # wall time the current speech began
     windows = None                     # speaker windows of this segment while the gate is on
     other_next = CHECK_AFTER_S         # the next Smart Turn check during a run of other voices
+    other_pc = None                    # Smart Turn's last P(done) on the user's words in that run
     ignored_s = 0.0                    # other voices trimmed from this segment
 
     def gate_active():
@@ -1422,6 +1445,12 @@ def main():
         mouth.resume()
         log(f"barge-in: resumed ({why})")
 
+    def judges_run(windows) -> bool:
+        """Will Smart Turn judge a run of other voices here (so it can wait for that)? Only with
+        end_on_other on and his words heard long enough to be judged."""
+        return (windows is not None and windows.config["end_on_other"] and Larmor_s >= MIN_SPEECH_S
+                and windows.has_user())
+
     try:
         while True:
             if mac_audio_released(router):
@@ -1447,8 +1476,11 @@ def main():
                     fr, buf = buf[:FRAME], buf[FRAME:]
                     # Queued lines wait while a segment is open, unless its windows already say
                     # other voices (a run of drop_min_s): the TV doesn't hold a reply.
+                    # With his words in the segment, a run Smart Turn hasn't judged yet (it does, later
+                    # in this frame) doesn't release it: that is his voice dipping, not the TV.
                     voice.set(in_speech, in_speech and windows is not None
-                              and windows.other_run_s() >= windows.drop_min_s)
+                              and other_run_counts(windows.other_run_s(), other_pc, windows.drop_min_s,
+                                                   judges_run(windows)))
                     p = vad(fr)
                     if not in_speech:
                         pre.append(fr)
@@ -1463,7 +1495,7 @@ def main():
                             probe = None
                             barge.reset()
                             windows = new_segment_windows(speech)
-                            other_next, ignored_s = CHECK_AFTER_S, 0.0
+                            other_next, ignored_s, other_pc = CHECK_AFTER_S, 0.0, None
                         continue
                     speech.append(fr)
                     if windows is not None:
@@ -1479,7 +1511,7 @@ def main():
                     other_s = (windows.other_run_s() if windows is not None and windows.config["end_on_other"]
                                and windows.has_user() else 0.0)
                     if other_s == 0.0:
-                        other_next = CHECK_AFTER_S
+                        other_next, other_pc = CHECK_AFTER_S, None
                     pause_s = max(silent_s, other_s)
                     # barge-in, stage 1: their voice while a reply is audible -> pause (Barge).
                     # Not while the reply plays on the phone: VPIO can't cancel that echo.
@@ -1538,6 +1570,7 @@ def main():
                                 # turn's audio starts the next one
                                 forget_front(cand["n"])
                                 silent_s, next_check, barged, other_next = 0.0, CHECK_AFTER_S, False, CHECK_AFTER_S
+                                other_pc = None
                                 cand = None
                                 continue
                             cand = None
@@ -1562,7 +1595,8 @@ def main():
                                 log(f"speaker windows: ignored {ignored_s:.0f} s of other voices so far")
                     dur = len(speech) * fs
                     hard = dur >= MAX_TURN_S or silent_s >= MAX_PAUSE_S
-                    other_hard = not hard and other_s >= MAX_PAUSE_S
+                    other_hard = not hard and other_run_counts(other_s, other_pc, MAX_PAUSE_S,
+                                                               judges_run(windows))
                     done = hard or other_hard
                     checking = silent_s >= next_check or (other_s > silent_s and other_s >= other_next)
                     if not done and checking and Larmor_s >= MIN_SPEECH_S:
@@ -1576,6 +1610,8 @@ def main():
                             next_check = silent_s + RECHECK_EVERY_S
                         if other_s >= other_next:
                             other_next = other_s + RECHECK_EVERY_S
+                        if other_s > 0.0:
+                            other_pc = pc
                         log(f"pause {pause_s:.1f}s{' (other voices)' if other_s > silent_s else ''}, "
                             f"P(done)={pc:.2f} (need {need:.2f}) -> {'checking text' if done else 'waiting'}")
                     if done:

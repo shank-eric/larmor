@@ -416,6 +416,51 @@ class FakeMic:
                 yield samples
 
 
+class MidSentenceTurn:
+    """Smart Turn that hears anything shorter than 9 s as stopping mid-sentence, longer as done."""
+
+    def __init__(self, *args):
+        pass
+
+    def p_complete(self, audio):
+        return 0.01 if len(audio) / SR < 9.0 else 0.99
+
+
+@unittest.skipIf(ear is None, SKIP)
+class OtherRunCountsTests(unittest.TestCase):
+    def test_a_short_run_never_counts(self):
+        self.assertFalse(ear.other_run_counts(1.0, None, 2.5))
+        self.assertFalse(ear.other_run_counts(1.0, 0.99, 2.5))
+
+    def test_a_run_counts_before_smart_turn_has_judged_or_when_it_says_done(self):
+        self.assertTrue(ear.other_run_counts(2.5, None, 2.5))
+        self.assertTrue(ear.other_run_counts(2.5, 0.5, 2.5))
+        self.assertTrue(ear.other_run_counts(2.5, ear.OTHER_MID_P, 2.5))
+
+    def test_a_run_does_not_count_while_the_users_words_stop_mid_sentence(self):
+        self.assertFalse(ear.other_run_counts(2.5, 0.01, 2.5))
+        self.assertFalse(ear.other_run_counts(6.0, 0.19, 2.5))
+
+    def test_a_run_counts_at_the_cap_whatever_smart_turn_says(self):
+        self.assertTrue(ear.other_run_counts(ear.MAX_OTHER_S, 0.01, 2.5))
+
+    def test_with_his_words_heard_a_run_smart_turn_has_not_judged_yet_waits_for_it(self):
+        self.assertFalse(ear.other_run_counts(1.5, None, 1.5, judged=True))
+        self.assertFalse(ear.other_run_counts(3.0, None, 2.5, judged=True))
+        self.assertFalse(ear.other_run_counts(ear.MAX_OTHER_S - 0.1, None, 2.5, judged=True))
+        # judged: the verdict decides, as before
+        self.assertTrue(ear.other_run_counts(3.0, 0.5, 2.5, judged=True))
+        self.assertFalse(ear.other_run_counts(3.0, 0.01, 2.5, judged=True))
+
+    def test_an_unjudged_run_still_counts_at_the_cap_so_nothing_hangs(self):
+        self.assertTrue(ear.other_run_counts(ear.MAX_OTHER_S, None, 2.5, judged=True))
+        self.assertTrue(ear.other_run_counts(ear.MAX_OTHER_S, None, 1.5, judged=True))
+
+    def test_with_no_words_of_his_an_unjudged_run_counts_at_the_floor_as_before(self):
+        self.assertTrue(ear.other_run_counts(1.5, None, 1.5, judged=False))
+        self.assertFalse(ear.other_run_counts(1.4, None, 1.5, judged=False))
+
+
 @unittest.skipIf(ear is None, SKIP)
 class EarLoopTests(unittest.TestCase):
     def setUp(self):
@@ -484,6 +529,80 @@ class EarLoopTests(unittest.TestCase):
         windows = [line for line in self.speaker_lines() if line.get("kind") == "windows"]
         self.assertEqual(windows[0]["outcome"], "split")
         self.assertTrue(windows[0]["cut_text"])
+
+    def test_other_voices_in_the_middle_of_a_sentence_do_not_split_the_turn(self):
+        # the user, 4 s scored as other voices (their own voice dipping, say), the user again
+        ear.SmartTurn = MidSentenceTurn
+        turns = self.run_main([(1.0, 0), (3.0, USER), (4.0, TV), (3.0, USER), (2.0, 0)], {"mode": "on"})
+        self.assertEqual([turn["text"] for turn in turns], ["user words"])
+        audio = next(audio for _, audio in self.heard if np.abs(audio).max() > 0.2)
+        self.assertGreater(seconds_of(audio, USER), 5.5)
+
+    def test_other_voices_after_an_unfinished_sentence_end_the_turn_at_the_cap(self):
+        ear.SmartTurn = MidSentenceTurn
+        turns = self.run_main([(1.0, 0), (3.0, USER), (16.0, TV), (2.0, 0)], {"mode": "on"})
+        self.assertEqual([turn["text"] for turn in turns], ["user words"])
+        at_s, audio = next((at, audio) for at, audio in self.heard if np.abs(audio).max() > 0.2)
+        self.assertGreater(at_s, 4.0 + ear.MAX_OTHER_S - 1.5, "waited out the unfinished sentence")
+        self.assertLess(at_s, 4.0 + ear.MAX_OTHER_S + 1.5)
+
+    def record_hold(self):
+        """Record each change of UserVoice.other (the hold poll releases a queued line on it)."""
+        log = []
+        orig = ear.UserVoice.set
+        test = self
+
+        def set_(voice, open_, other=False, now=None):
+            if bool(open_ and other) != voice.other:
+                log.append((round(test.mic.at_s, 2), bool(open_ and other)))
+            return orig(voice, open_, other, now)
+        ear.UserVoice.set = set_
+        self.addCleanup(setattr, ear.UserVoice, "set", orig)
+        return log
+
+    def test_a_held_reply_is_not_released_by_other_voices_in_the_middle_of_a_sentence(self):
+        ear.SmartTurn = MidSentenceTurn
+        flips = self.record_hold()
+        turns = self.run_main([(1.0, 0), (3.0, USER), (4.0, TV), (3.0, USER), (2.0, 0)], {"mode": "on"})
+        self.assertEqual([turn["text"] for turn in turns], ["user words"])
+        self.assertEqual(flips, [], "voice.other flipped True while his words stopped mid-sentence")
+
+    def test_a_held_reply_is_released_after_the_cap_on_an_unfinished_sentence(self):
+        ear.SmartTurn = MidSentenceTurn
+        flips = self.record_hold()
+        self.run_main([(1.0, 0), (3.0, USER), (16.0, TV), (2.0, 0)], {"mode": "on"})
+        released = [at for at, other in flips if other]
+        self.assertTrue(released, "an unfinished sentence held the reply past MAX_OTHER_S")
+        self.assertGreater(released[0], 4.0 + ear.MAX_OTHER_S - 1.5)
+        self.assertLess(released[0], 4.0 + ear.MAX_OTHER_S + 1.5)
+
+    def test_a_held_reply_is_released_when_smart_turn_says_the_sentence_is_done(self):
+        flips = self.record_hold()           # AlwaysDoneTurn: the run is a real pause
+        self.run_main([(1.0, 0), (3.0, USER), (6.0, TV), (2.0, 0)], {"mode": "on"})
+        released = [at for at, other in flips if other]
+        self.assertTrue(released)
+        self.assertLess(released[0], 4.0 + ear.MAX_OTHER_S - 1.5)
+
+    def test_a_held_reply_is_released_by_the_tv_alone_as_before(self):
+        flips = self.record_hold()
+        self.run_main([(1.0, 0), (6.0, TV), (2.0, 0)], {"mode": "on"})
+        released = [at for at, other in flips if other]
+        self.assertTrue(released, "a segment of only other voices still held the reply")
+        # the first run of drop_min_s (1.5 s) after it opened at 1 s, not the 8 s cap
+        self.assertLess(released[0], 1.0 + 1.5 + 2.0)
+
+    def test_a_run_that_jumps_past_the_pause_cap_unjudged_does_not_end_the_turn(self):
+        # reclustering can turn a group of his own windows into "other" at once: the run goes from
+        # 0 to over MAX_PAUSE_S in one frame, before Smart Turn has judged his words
+        ear.SmartTurn = MidSentenceTurn
+        real = speaker_log.TurnWindows.other_run_s
+        self.addCleanup(setattr, speaker_log.TurnWindows, "other_run_s", real)
+        speaker_log.TurnWindows.other_run_s = (
+            lambda windows: (lambda run: max(run, ear.MAX_PAUSE_S + 0.5) if run else run)(real(windows)))
+        turns = self.run_main([(1.0, 0), (3.0, USER), (4.0, TV), (3.0, USER), (2.0, 0)], {"mode": "on"})
+        self.assertEqual([turn["text"] for turn in turns], ["user words"])
+        audio = next(audio for _, audio in self.heard if np.abs(audio).max() > 0.2)
+        self.assertGreater(seconds_of(audio, USER), 5.5)
 
     def test_a_minute_of_tv_alone_is_ignored_and_never_reaches_the_turn_cap(self):
         turns = self.run_main([(1.0, 0), (70.0, TV), (3.0, 0)], {"mode": "on"}, pace=0.03)

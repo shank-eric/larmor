@@ -6,9 +6,12 @@ out to. Run from the Larmor checkout with Larmor's own Python (the menu bar's .v
 Commands: status, pause, resume, stop, start [session id], phone-on, phone-off, bridge-stop.
 
 Prints exactly one JSON line and exits 0 once it has printed it:
-    {"ok": bool, "why": str, "away": bool, "bridge": bool, "voice": {"on": bool, "paused": bool}}
+    {"ok": bool, "why": str, "away": bool, "bridge": bool,
+     "voice": {"on": bool, "paused": bool, "session_id": str|null}}
 "ok" false carries the reason in "why" (not paired, firewall, voice isn't on, ...). The state
-fields are read after the command ran. An unknown command exits 2 with usage and no JSON.
+fields are read after the command ran. "session_id" is the voice session's id once its claim hook
+has recorded it, and null while voice is off or before then, so readers must handle null while on.
+An unknown command exits 2 with usage and no JSON.
 
   pause / resume   the file the ear watches; pause needs voice on
   stop             the menu's Stop voice (writes what end_voice writes, ends the ear if the
@@ -136,11 +139,12 @@ def state(bridge, base=None, why: str = "") -> dict:
             return read()
         except Exception:  # noqa: BLE001
             return default
-    voice = get(lambda: voice_start.voice_state(base), {"on": False, "paused": False})
+    voice = get(lambda: voice_start.voice_state(base), {"on": False, "paused": False, "session_id": None})
     return {"ok": not why, "why": why,
             "away": bool(get(lambda: phone_contracts.read_away(base)["on"], False)),
             "bridge": bool(get(lambda: bridge.running, False)),
-            "voice": {"on": bool(voice["on"]), "paused": bool(voice["paused"])}}
+            "voice": {"on": bool(voice["on"]), "paused": bool(voice["paused"]),
+                      "session_id": voice.get("session_id") if voice["on"] else None}}
 
 
 def main(argv) -> int:

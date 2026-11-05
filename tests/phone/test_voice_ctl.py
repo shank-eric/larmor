@@ -57,13 +57,25 @@ class RunTests(Env):
         out = self.run_cmd("status")
         self.assertEqual(set(out), KEYS)
         self.assertEqual(out, {"ok": True, "why": "", "away": False, "bridge": False,
-                               "voice": {"on": False, "paused": False}})
+                               "voice": {"on": False, "paused": False, "session_id": None}})
+
+    def test_status_carries_the_voice_session_id_only_while_voice_is_on(self):
+        self.assertIsNone(self.run_cmd("status")["voice"]["session_id"])
+        self.voice_on()
+        self.assertEqual(self.run_cmd("status")["voice"],
+                         {"on": True, "paused": False, "session_id": "s"})
+        (self.base / "session").write_text(json.dumps({"on": False, "owner": os.getpid(), "session_id": "s"}))
+        self.assertIsNone(self.run_cmd("status")["voice"]["session_id"])       # a session that ended isn't reported
+
+    def test_status_with_voice_on_but_no_id_recorded_yet_gives_null(self):
+        (self.base / "session").write_text(json.dumps({"on": True, "owner": os.getpid()}))   # start_voice, before the claim hook
+        self.assertEqual(self.run_cmd("status")["voice"], {"on": True, "paused": False, "session_id": None})
 
     def test_pause_and_resume(self):
         self.assertEqual(self.run_cmd("pause")["why"], "Voice isn't on")
         self.voice_on()
-        self.assertEqual(self.run_cmd("pause")["voice"], {"on": True, "paused": True})
-        self.assertEqual(self.run_cmd("resume")["voice"], {"on": True, "paused": False})
+        self.assertEqual(self.run_cmd("pause")["voice"], {"on": True, "paused": True, "session_id": "s"})
+        self.assertEqual(self.run_cmd("resume")["voice"], {"on": True, "paused": False, "session_id": "s"})
 
     def test_stop_voice(self):
         self.voice_on()

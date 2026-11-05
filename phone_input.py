@@ -21,6 +21,7 @@ import hmac
 import ipaddress
 import secrets
 import socket
+import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
@@ -28,6 +29,7 @@ import aiohttp
 from aiohttp import web
 
 import phone_contracts as pc
+import phone_openmic
 import phone_replies
 
 MAX_PRESS_S = 60.0                                   # same cap as the ear's MAX_TURN_S
@@ -190,6 +192,9 @@ async def handle_ptt_start(conn: Any, msg: Dict[str, Any]) -> None:
     Mouth if it is talking (the press interrupts it) and starts buffering frames in
     conn.ptt for turn id msg['id']. A second start replaces an unfinished press."""
     conn.ptt.clear()
+    if conn.open_mic is not None:
+        conn.open_mic.reset()                         # a held press beats a hands-free turn
+        conn.open_press = {}
     if pc.paused_path(conn.base).exists():
         await conn.error(pc.ERR_PAUSED)
         return
@@ -210,6 +215,10 @@ async def handle_ptt_end(conn: Any, msg: Dict[str, Any]) -> None:
     if not press or press.get("id") != msg.get("id"):
         return                                        # no accepted press, or a stale end
     conn.ptt.clear()
+    _spawn_press(conn, press)
+
+
+def _spawn_press(conn: Any, press: Dict[str, Any]) -> None:
     task = asyncio.ensure_future(_finish_press(conn, press))
     conn.app["press_tasks"].add(task)
     task.add_done_callback(conn.app["press_tasks"].discard)
@@ -220,8 +229,10 @@ async def _finish_press(conn: Any, press: Dict[str, Any]) -> None:
     an error (too_short / paused / loading / no_session) otherwise."""
     try:
         pcm = bytes(press["buf"])
+        quiet = bool(press.get("quiet"))              # open mic: noise is not worth an error
         if len(pcm) < MIN_PRESS_BYTES:
-            await conn.error(pc.ERR_TOO_SHORT)        # cannot hold 0.3 s of speech
+            if not quiet:
+                await conn.error(pc.ERR_TOO_SHORT)    # cannot hold 0.3 s of speech
             return
         try:
             result = await call_ear_inject(pcm, press["id"], press["interrupt"], conn.base)
@@ -233,7 +244,8 @@ async def _finish_press(conn: Any, press: Dict[str, Any]) -> None:
             return
         dropped = result["dropped"]
         if dropped == pc.DROP_TOO_SHORT:
-            await conn.error(pc.ERR_TOO_SHORT)
+            if not quiet:
+                await conn.error(pc.ERR_TOO_SHORT)
         elif dropped == pc.DROP_PAUSED:
             await conn.error(pc.ERR_PAUSED)
         elif dropped == pc.DROP_LOADING:
@@ -255,11 +267,126 @@ async def on_audio_frame(conn: Any, frame: bytes) -> None:
     """Appends a frame to the current press buffer. Frames outside a press (no ptt_start
     accepted) are ignored, and a press stops growing at MAX_PRESS_S."""
     buf = conn.ptt.get("buf")
-    if buf is None or len(buf) + len(frame) > MAX_PRESS_BYTES:
+    if buf is None:
+        if conn.open_mic is not None:
+            await _open_mic_frame(conn, frame)
+        return
+    if len(buf) + len(frame) > MAX_PRESS_BYTES:
         return
     buf.extend(frame)
+
+
+# ------------------------------------------------------------ open mic ----
+def echo_hold(conn: Any) -> bool:
+    """True while the phone is playing a reply (or just stopped), or a Mac reply was just heard."""
+    now = phone_openmic.clock()
+    tail = float(conn.open_mic.cfg["echo_tail_s"])
+    return now < conn.play_until + tail or now < conn.hold_until
+
+
+async def mac_is_speaking(base: Optional[Any] = None) -> bool:
+    """The ear's /state: a reply is playing on the Mac speaker (route not the phone). The phone
+    mic hears it, with no echo reference, so it is not the user. Failure means "no"."""
+    port = read_ear_port(base)
+    if port is None:
+        return False
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=LOCAL_TIMEOUT_S)) as session:
+            async with session.get("http://127.0.0.1:%d/state" % port) as resp:
+                st = await resp.json(content_type=None)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(st.get("speaking")) and st.get("route", pc.ROUTE_MAC) != pc.ROUTE_PHONE
+
+
+async def release_ear_floor(base: Optional[Any] = None) -> None:
+    """Closes the ear's open press without a turn. The onset /stop opened it (the Mac mic is
+    deaf to turns while a press is open, up to PRESS_OPEN_S), and only an /inject closes it.
+    An empty /inject does: the ear marks the press over, then drops the empty audio as
+    too_short before it would touch the Mouth. Best effort."""
+    port = read_ear_port(base)
+    if port is None:
+        return
+    headers = {pc.INJECT_TURN_HEADER: "release", "Content-Type": pc.INJECT_CONTENT_TYPE}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=INJECT_TIMEOUT_S)) as session:
+            async with session.post(pc.inject_url(port, False), data=b"", headers=headers) as resp:
+                await resp.read()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def drop_open_press(conn: Any) -> None:
+    """An open-mic turn that ends without being sent (mic turned off, page gone or hidden, a
+    reply started playing, the Mac began speaking, too short): dropped on purpose, never sent
+    as a partial turn, and the ear's press floor is released."""
+    press, conn.open_press = conn.open_press, {}
+    if conn.open_mic is not None:
+        conn.open_mic.reset()
+    if press:
+        # A task, so the close still lands when the socket (and this handler) is going away.
+        task = asyncio.ensure_future(release_ear_floor(conn.base))
+        conn.app["press_tasks"].add(task)
+        task.add_done_callback(conn.app["press_tasks"].discard)
+
+
+async def handle_open_mic(conn: Any, msg: Dict[str, Any]) -> None:
+    """on: start cutting streamed frames into turns (refused while paused). off: drop any
+    open segment (and release the ear's floor)."""
+    await drop_open_press(conn)
+    if not msg.get("on"):
+        conn.open_mic = None
+        return
+    if pc.paused_path(conn.base).exists():
+        conn.open_mic = None
+        await conn.error(pc.ERR_PAUSED)
+        return
+    conn.open_mic = phone_openmic.Segmenter(conn.config.get("open_mic"))
+    conn.hold_until = 0.0
+
+
+def _log(*parts: Any) -> None:
+    print(time.strftime("%H:%M:%S"), "[phone]", *parts, flush=True)
+
+
+async def _open_mic_frame(conn: Any, frame: bytes) -> None:
+    seg = conn.open_mic
+    held = echo_hold(conn)
+    event = seg.feed(frame, held)
+    if event == "start":
+        if pc.paused_path(conn.base).exists():
+            seg.reset()
+            return
+        if await mac_is_speaking(conn.base):
+            seg.reset()                               # the Mac's own reply, heard by the phone
+            conn.hold_until = phone_openmic.clock() + float(seg.cfg["echo_tail_s"])
+            _log("open mic: ignored the Mac speaker (floor %.0f)" % seg.floor)
+            return
+        # The same /stop a press makes: it also marks the phone floor the Mac mic honours.
+        interrupted = await stop_ear_mouth(conn.base)
+        conn.open_press = {"id": "o%s%s" % (format(int(time.time() * 1000), "x"), secrets.token_hex(2)),
+                           "interrupt": interrupted}
+    elif event == "end":
+        press = conn.open_press
+        pcm = seg.take()
+        if held or (press and await mac_is_speaking(conn.base)):
+            # A reply began (here, or on the Mac speaker): this audio is the reply or the user
+            # talking over it. /inject would stop the Mouth, which open mic must not do.
+            _log("open mic: dropped a turn that overlapped a reply")
+            await drop_open_press(conn)
+            return
+        conn.open_press = {}
+        if press:
+            _log("open mic: turn %.1fs peak %.0f floor %.0f" % (len(pcm) / 2.0 / pc.PTT_RATE, seg.peak, seg.floor))
+            if len(pcm) < MIN_PRESS_BYTES:
+                await release_ear_floor(conn.base)    # too short to send: close the press
+                return
+            press = dict(press, buf=bytearray(pcm), quiet=True)
+            _spawn_press(conn, press)
 
 
 async def on_disconnect(conn: Any) -> None:
     """An open press is dropped without sending a turn."""
     conn.ptt.clear()
+    await drop_open_press(conn)
+    conn.open_mic = None

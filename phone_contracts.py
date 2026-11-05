@@ -47,8 +47,9 @@ C_PAUSE = "pause"                # {on}
 C_AWAY = "away"                  # {on}
 C_PUSH_SUB = "push_sub"          # {subscription}
 C_VISIBLE = "visible"            # {on}  the page is visible (true) or hidden (false)
+C_OPEN_MIC = "open_mic"          # {on}  hands-free: the bridge cuts the streamed frames into turns
 CLIENT_TYPES = (C_HELLO, C_PTT_START, C_PTT_END, C_PTT_CANCEL, C_PLAY,
-                C_STOP, C_PAUSE, C_AWAY, C_PUSH_SUB, C_VISIBLE)
+                C_STOP, C_PAUSE, C_AWAY, C_PUSH_SUB, C_VISIBLE, C_OPEN_MIC)
 
 # server to client
 S_SNAPSHOT = "snapshot"          # {last, state, lines?, last_turn?}
@@ -68,6 +69,7 @@ CLIENT_FIELDS: Dict[str, tuple] = {
     C_HELLO: ("token",), C_PTT_START: ("id",), C_PTT_END: ("id",),
     C_PTT_CANCEL: (), C_PLAY: ("msg_id",), C_STOP: (), C_PAUSE: ("on",),
     C_AWAY: ("on",), C_PUSH_SUB: ("subscription",), C_VISIBLE: ("on",),
+    C_OPEN_MIC: ("on",),
 }
 SERVER_FIELDS: Dict[str, tuple] = {
     S_SNAPSHOT: ("last", "state"),
@@ -498,6 +500,21 @@ SINK_PHONE = "phone"
 EAR_STOP_BUTTON = "stop_button"
 
 
+# Open mic (hands-free). Tuned on the real phone through phone.json "open_mic" (no env overrides).
+# rms values are int16 units. See phone_openmic.Segmenter.
+OPEN_MIC_DEFAULTS: Dict[str, Any] = {
+    "abs_min_rms": 300.0,     # never trigger below this level, whatever the room floor says
+    "ratio": 3.0,             # speech must be this many times the room's noise floor
+    "onset_frames": 8,        # of the last onset_window frames (20 ms each) must be over the threshold
+    "onset_window": 15,
+    "end_s": 1.2,             # this much quiet ends the turn
+    "pre_roll_s": 0.4,
+    "tail_s": 0.3,            # trailing quiet kept on a sent turn
+    "max_s": 18.0,            # under the ear's PRESS_OPEN_S (20 s)
+    "echo_tail_s": 0.8,       # the mic stays shut this long after a reply stops playing
+}
+
+
 def default_config(base: Optional[Any] = None) -> Dict[str, Any]:
     h = home(base)
     return {
@@ -507,6 +524,7 @@ def default_config(base: Optional[Any] = None) -> Dict[str, Any]:
         "key": str(h / "phone-key.pem"),
         "sink_port": DEFAULT_SINK_PORT,
         "keep_mac_mic": False,
+        "open_mic": dict(OPEN_MIC_DEFAULTS),
         "notify": {"include_text": False, "mac_idle_s": 120,
                    "throttle_s": 60, "finished_after_s": 300},
     }
@@ -533,8 +551,8 @@ def load_config(base: Optional[Any] = None, env: Optional[Dict[str, str]] = None
     saved = read_json(config_path(base))
     if isinstance(saved, dict):
         for key, value in saved.items():
-            if key == "notify" and isinstance(value, dict):
-                cfg["notify"].update(value)
+            if isinstance(value, dict) and isinstance(cfg.get(key), dict):
+                cfg[key].update(value)            # a saved block adds to the defaults, not replaces them
             else:
                 cfg[key] = value
     for key in list(cfg):
@@ -543,6 +561,8 @@ def load_config(base: Optional[Any] = None, env: Optional[Dict[str, str]] = None
                 raw = env.get(ENV_PREFIX + "NOTIFY_" + sub.upper())
                 if raw is not None:
                     cfg["notify"][sub] = _coerce(raw, cfg["notify"][sub])
+        elif isinstance(cfg[key], dict):
+            continue                                # open_mic: phone.json only, never a string from env
         else:
             raw = env.get(ENV_PREFIX + key.upper())
             if raw is not None:

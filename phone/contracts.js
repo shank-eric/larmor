@@ -21,6 +21,7 @@
     C_AWAY: "away",
     C_PUSH_SUB: "push_sub",
     C_VISIBLE: "visible",
+    C_OPEN_MIC: "open_mic",
 
     // server to client
     S_SNAPSHOT: "snapshot",

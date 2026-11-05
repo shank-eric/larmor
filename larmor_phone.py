@@ -38,6 +38,7 @@ from aiohttp import WSMsgType, web
 import phone_contracts as pc
 import phone_input
 import phone_notify
+import phone_openmic
 import phone_replies
 
 PHONE_DIR = Path(__file__).resolve().parent / "phone"
@@ -53,6 +54,10 @@ class Conn:
         self.request = request
         self.authed = False           # set by phone_input.handle_hello
         self.ptt: Dict[str, Any] = {}  # Agent A's per-connection press state
+        self.open_mic: Optional[Any] = None   # phone_openmic.Segmenter while hands-free is on
+        self.open_press: Dict[str, Any] = {}  # the open-mic turn being recorded
+        self.play_until = 0.0         # when the page finishes playing what we have sent it
+        self.hold_until = 0.0         # open mic is shut until then (a Mac reply was heard)
 
     @property
     def base(self) -> Optional[Path]:
@@ -63,9 +68,12 @@ class Conn:
         return self.app["config"]
 
     async def send(self, type_: str, **fields: Any) -> None:
+        if type_ in (pc.S_FLUSH, pc.S_AUDIO_START):
+            self.play_until = 0.0         # the page drops what it had scheduled
         await self.ws.send_str(pc.encode_msg(type_, **fields))
 
     async def send_audio(self, frame: bytes) -> None:
+        self.play_until = phone_openmic.advance_playhead(self.play_until, len(frame))
         await self.ws.send_bytes(frame)
 
     async def error(self, code: str) -> None:
@@ -92,6 +100,7 @@ DISPATCH: Dict[str, Handler] = {
     pc.C_AWAY: phone_replies.handle_away,            # B
     pc.C_PUSH_SUB: phone_notify.handle_push_sub,     # C
     pc.C_VISIBLE: handle_visible,                    # C, then B
+    pc.C_OPEN_MIC: phone_input.handle_open_mic,      # A
 }
 # Binary frames (PTT audio) go to phone_input.on_audio_frame.
 # On disconnect, phone_input.on_disconnect and phone_replies.on_disconnect run.

@@ -19,8 +19,12 @@
       button.textContent = "Hold to talk";
       status.className = "ptt-status";
       status.setAttribute("aria-live", "polite");
+      var openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "openmic";
       el.appendChild(status);         // the status sits above the button (styles in index.html)
       el.appendChild(button);
+      el.appendChild(openBtn);
 
       var audioContext = null;
       var worklet = null;
@@ -31,16 +35,65 @@
       var live = false;           // ptt_start was sent for this press
       var pressNumber = 0;        // identifies the current press; late async work checks it
       var turnId = "";
+      var openMic = false;        // hands-free: frames stream all the time, the bridge cuts turns
+      var wakeLock = null;
+      var openGen = 0;            // which startOpenMic call is current (a tap off and on again)
 
       function say(text) { status.textContent = text; }
 
       function render() {
         var online = ctx.isConnected();
         button.disabled = paused || !online;
+        openBtn.disabled = paused || !online;
+        openBtn.textContent = openMic ? "Open mic: on" : "Open mic: off";
+        openBtn.classList.toggle("on", openMic);
+        openBtn.setAttribute("aria-pressed", openMic ? "true" : "false");
         button.classList.toggle("down", held);
         if (paused) { say("Voice is paused"); }
         else if (!online) { say("Connecting…"); }
         else if (status.textContent === "Connecting…" || status.textContent === "Voice is paused") { say(""); }
+        else if (openMic && !held && !status.textContent) { say("Listening…"); }
+      }
+
+      // Hands-free. The mic track stays on and every frame goes to the bridge; it cuts the
+      // turns and shuts itself while a reply plays (so there is no echo handling here).
+      async function startOpenMic() {
+        openMic = true;
+        var mine = ++openGen;
+        render();
+        try {
+          await ensureMic();
+        } catch (error) {
+          if (mine !== openGen) { return; }
+          openMic = false;
+          say("The microphone is blocked. Allow it for this site in Chrome, then try again.");
+          render();
+          return;
+        }
+        if (!openMic || mine !== openGen) { return; }    // switched off while the mic was opening
+        track().enabled = true;
+        worklet.port.postMessage({ type: "active", on: true });
+        ctx.send(C.C_OPEN_MIC, { on: true });
+        try {
+          if (navigator.wakeLock) {
+            var lock = await navigator.wakeLock.request("screen");
+            if (openMic && mine === openGen) { wakeLock = lock; }
+            else { lock.release(); }                  // turned off while it was being granted
+          }
+        } catch (error) { wakeLock = null; }          // best effort: the screen may sleep
+        render();
+      }
+
+      function stopOpenMic(tellBridge) {
+        if (!openMic) { return; }
+        openMic = false;
+        openGen += 1;
+        if (tellBridge) { ctx.send(C.C_OPEN_MIC, { on: false }); }
+        if (!live && track()) { track().enabled = false; }
+        if (!live && worklet) { worklet.port.postMessage({ type: "active", on: false }); }
+        if (wakeLock) { try { wakeLock.release(); } catch (error) {} wakeLock = null; }
+        if (status.textContent === "Listening…") { say(""); }
+        render();
       }
 
       function newTurnId() {
@@ -68,7 +121,7 @@
           var source = audioContext.createMediaStreamSource(acquired);
           worklet = new AudioWorkletNode(audioContext, "larmor-capture");
           worklet.port.onmessage = function (event) {
-            if (live) { ctx.sendBinary(event.data); }
+            if (live || openMic) { ctx.sendBinary(event.data); }
           };
           source.connect(worklet);
           stream = acquired;
@@ -79,6 +132,7 @@
 
       // Stop the mic for real (page hidden, voice paused). The next press asks again.
       function releaseMic() {
+        stopOpenMic(true);                            // the bridge drops the open turn and frees the Mac mic
         endPress(true);
         if (stream) {
           stream.getTracks().forEach(function (track) { track.stop(); });
@@ -96,8 +150,8 @@
         held = false;
         live = false;
         pressNumber += 1;
-        if (track()) { track().enabled = false; }
-        if (worklet) { worklet.port.postMessage({ type: "active", on: false }); }
+        if (track()) { track().enabled = openMic; }
+        if (worklet) { worklet.port.postMessage({ type: "active", on: openMic }); }
         if (wasLive) {
           ctx.send(cancel ? C.C_PTT_CANCEL : C.C_PTT_END, cancel ? {} : { id: turnId });
         }
@@ -139,6 +193,9 @@
         else { held = false; pressNumber += 1; say(""); render(); }
       }
 
+      openBtn.addEventListener("click", function () {
+        if (openMic) { stopOpenMic(true); } else { startOpenMic(); }
+      });
       button.addEventListener("pointerdown", press);
       button.addEventListener("pointerup", release);
       button.addEventListener("pointercancel", function () {
@@ -148,6 +205,7 @@
 
       ctx.onConnection(function (on) {
         if (!on && live) { endPress(true); }
+        if (!on) { stopOpenMic(false); }              // the bridge forgets it with the socket
         render();
       });
       ctx.on(C.S_HEARD, function (msg) { say("Heard: " + msg.text); });
@@ -159,7 +217,7 @@
       });
       ctx.on(C.S_ERROR, function (msg) {
         var text = {
-          too_short: "Too short, nothing heard. Hold a little longer.",
+          too_short: openMic ? "" : "Too short, nothing heard. Hold a little longer.",
           paused: "Voice is paused on the Mac.",
           loading: "Still loading. Try again in a moment.",
           no_session: "No Claude session is listening.",

@@ -212,6 +212,22 @@ class InjectTests(unittest.TestCase):
         self.assertEqual(self.post(tone(1.0))["dropped"], "paused")
         self.assertEqual(self.lines(), [])
 
+    def test_empty_inject_closes_a_press_and_leaves_a_speaking_mouth_alone(self):
+        """The bridge closes an abandoned open-mic press with an empty /inject: the ear marks
+        the press over, and does no turn, transcript or Mouth stop."""
+        router = ear.Router(self.audio, base=Path(self.tmp.name))
+        saved, ear.ROUTER = ear.ROUTER, router
+        self.addCleanup(setattr, ear, "ROUTER", saved)
+        router.phone_activity("start")                            # the onset's /stop
+        self.assertTrue(router.press_open(router.press_at + 1))
+        self.mouth.speaking = True
+        r = requests.post(pc.inject_url(self.port, False), data=b"",
+                          headers={pc.INJECT_TURN_HEADER: "release"}, timeout=10)
+        self.assertEqual(r.json()["dropped"], "too_short")
+        self.assertFalse(router.press_open(router.press_at + 1))
+        self.assertEqual((self.mouth.stops, self.lines(), self.heard), (0, [], []))
+        self.assertTrue(self.mouth.speaking)
+
     def test_browser_requests_are_still_refused(self):
         r = requests.post(pc.inject_url(self.port), data=b"\0\0",
                           headers={"Origin": "https://evil.example"}, timeout=5)

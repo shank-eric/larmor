@@ -21,7 +21,33 @@
     not_spoken_away: "Not spoken: this phone wasn't connected"
   };
 
+  // Decides what to do with each frame. A suspended context (Chrome does this, e.g. while the
+  // mic is open) has a frozen currentTime: frames queued against it stay silent until it
+  // resumes, so a suspended context is woken with resume() (once per suspended stretch) and
+  // the frames are still taken, to play when it runs. Only no context, or a closed one,
+  // drops them. onResumeFailed(audio) is called if resume() rejects.
+  function createFrameGate(onResumeFailed) {
+    var asked = false;
+    return {
+      reset: function () { asked = false; },
+      accept: function (audio) {
+        if (!audio || audio.state === "closed") { return false; }
+        if (audio.state === "running") { asked = false; return true; }
+        if (!asked) {
+          asked = true;
+          audio.resume().catch(function () { onResumeFailed(audio); });
+        }
+        return true;
+      }
+    };
+  }
+
+  function logState(what, audio) {
+    console.log("[larmor] " + what + ", audio.state=" + (audio ? audio.state : "none"));
+  }
+
   LarmorApp.register("player", {
+    createFrameGate: createFrameGate,   // for tests/phone/player_unlocked.test.mjs
     init: function (ctx) {
       // The lines and Stop go in the middle region; the Away line and its button go at the
       // top (index.html has the styles).
@@ -57,18 +83,18 @@
       var playAt = 0;
       var rate = C.TTS_RATE;
       var streaming = null;       // msg_id of the stream being received, or null
-      var accepting = false;      // play this stream's frames (audio was unlocked when it began)
 
       function say(t) { note.textContent = t || ""; }
 
-      // The context is only ever made inside a tap, so once it exists audio is allowed
-      // (it may still be finishing its resume when the first frames arrive).
-      function unlocked() { return !!audio && audio.state !== "closed"; }
+      var gate = createFrameGate(function (a) {
+        say("New reply. Tap Play to hear it (audio " + a.state + ").");
+      });
 
       // Chrome's autoplay rule: an AudioContext can only start from a user gesture.
       function unlock() {
         if (!audio) {
           try { audio = new AudioContext(); } catch (e) { return; }
+          audio.onstatechange = function () { logState("statechange", audio); };
         }
         if (audio.state !== "running") { audio.resume().catch(function () {}); }
       }
@@ -200,12 +226,13 @@
         streaming = msg.msg_id;
         playingId = msg.msg_id;
         rate = msg.rate || C.TTS_RATE;
-        accepting = unlocked();
-        if (!accepting) { say("New reply. Tap Play to hear it."); }
+        logState("audio_start " + msg.msg_id, audio);
+        gate.reset();
+        if (!gate.accept(audio)) { say("New reply. Tap Play to hear it."); }   // no context yet
         render();
       });
       ctx.onBinary(function (data) {
-        if (streaming && accepting && unlocked()) { schedule(data); }
+        if (streaming && gate.accept(audio)) { schedule(data); }
       });
       ctx.on(C.S_AUDIO_END, function (msg) {
         if (msg.msg_id === streaming) { streaming = null; }

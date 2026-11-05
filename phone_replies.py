@@ -17,6 +17,7 @@ import ipaddress
 import json
 import os
 import re
+import time
 import weakref
 from typing import Any, Dict, Optional
 
@@ -272,11 +273,18 @@ async def handle_play(conn: Any, msg: Dict[str, Any]) -> None:
     task.add_done_callback(done)
 
 
+def _log_start(msg_id: Any, rate: Any, how: str) -> None:
+    """One line on stdout (the menu bar sends it to ~/.larmor/phone.log) each time audio_start
+    goes to a page, so a silent reply can be told apart from one that never reached the phone."""
+    print(time.strftime("%H:%M:%S"), "[phone] audio_start sent", msg_id, "rate", rate, how, flush=True)
+
+
 async def _play(conn: Any, msg_id: str) -> None:
     try:
         pcm = pc.pcm_path(msg_id, conn.base)
         if pcm.exists():
             await conn.send(pc.S_AUDIO_START, msg_id=msg_id, rate=pc.TTS_RATE)
+            _log_start(msg_id, pc.TTS_RATE, "(replay)")
             with open(str(pcm), "rb") as f:
                 while True:
                     chunk = f.read(CACHE_CHUNK)
@@ -312,6 +320,7 @@ async def _resynth(conn: Any, msg_id: str, text: str) -> None:
                     if not started:
                         rate = int(r.headers.get("X-Sample-Rate") or pc.TTS_RATE)
                         await conn.send(pc.S_AUDIO_START, msg_id=msg_id, rate=rate)
+                        _log_start(msg_id, rate, "(re-synth)")
                         started = True
                     odd = b""
                     async for chunk in r.content.iter_any():
@@ -450,8 +459,9 @@ async def _relay(st: _Replies, m: Dict[str, Any]) -> None:
             task = st.plays.pop(conn, None)
             if task is not None:
                 task.cancel()                   # Claude talking now beats a replay
-            await _send(conn, pc.S_AUDIO_START, msg_id=m.get("msg_id"),
-                        rate=int(m.get("rate") or pc.TTS_RATE))
+            rate = int(m.get("rate") or pc.TTS_RATE)
+            await _send(conn, pc.S_AUDIO_START, msg_id=m.get("msg_id"), rate=rate)
+            _log_start(m.get("msg_id"), rate, "(live)")
     elif kind == pc.S_AUDIO_END:
         live, st.live = st.live, None
         if live is not None and live["conn"] is not None and not live["muted"]:

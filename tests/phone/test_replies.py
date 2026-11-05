@@ -5,6 +5,8 @@ Runs under both Pythons (3.9 bridge, 3.12 Larmor). A fake engine streams a sine 
 a fake ear records /stop; every Larmor file lives in a temp dir.
 """
 import asyncio
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -190,6 +192,18 @@ class SinkTests(RepliesBase):
         await self.expect(phone, pc.S_FLUSH)
         await phone.close()
         self.assertFalse(json.loads((await sink.receive(timeout=5)).data)["connected"])
+
+    async def test_audio_start_sent_is_logged(self):
+        sink, _ = await self.sink()
+        phone, _ = await self.phone()
+        await self.show(phone)
+        await sink.receive(timeout=5)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await sink.send_str(pc.encode_msg(pc.S_AUDIO_START, msg_id="m1", rate=24000))
+            await sink.send_str(pc.encode_msg(pc.S_AUDIO_END, msg_id="m1"))
+            await self.audio(phone)
+        self.assertIn("[phone] audio_start sent m1 rate 24000", out.getvalue())
 
     async def test_newest_phone_gets_the_audio(self):
         sink, _ = await self.sink()

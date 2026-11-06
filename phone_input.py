@@ -186,11 +186,18 @@ async def stop_ear_mouth(base: Optional[Any] = None) -> bool:
         return False
 
 
+async def ensure_away(conn: Any) -> None:
+    """Open mic and a press mean the user is on the phone: turn Away on when it is off, with the
+    phone's own Away button handler (same flag, same `state` push). Never turns it off."""
+    if not pc.read_away(conn.base)["on"]:
+        await phone_replies.handle_away(conn, {"on": True})
+
+
 # ------------------------------------------------------------------ PTT ----
 async def handle_ptt_start(conn: Any, msg: Dict[str, Any]) -> None:
-    """Refuses with error paused while ~/.larmor/paused exists. Otherwise stops the Mac's
-    Mouth if it is talking (the press interrupts it) and starts buffering frames in
-    conn.ptt for turn id msg['id']. A second start replaces an unfinished press."""
+    """Refuses with error paused while ~/.larmor/paused exists. Otherwise turns Away on if it is
+    off, stops the Mac's Mouth if it is talking (the press interrupts it) and starts buffering
+    frames in conn.ptt for turn id msg['id']. A second start replaces an unfinished press."""
     conn.ptt.clear()
     if conn.open_mic is not None:
         conn.open_mic.reset()                         # a held press beats a hands-free turn
@@ -205,6 +212,7 @@ async def handle_ptt_start(conn: Any, msg: Dict[str, Any]) -> None:
         await conn.error(pc.ERR_BAD_MESSAGE)
         return
     interrupted = await stop_ear_mouth(conn.base)
+    await ensure_away(conn)                           # after /stop: the ear stops the line itself once it sees Away
     conn.ptt.update({"id": turn_id, "buf": bytearray(), "interrupt": interrupted})
 
 
@@ -343,6 +351,7 @@ async def handle_open_mic(conn: Any, msg: Dict[str, Any]) -> None:
         return
     conn.open_mic = phone_openmic.Segmenter(conn.config.get("open_mic"))
     conn.hold_until = 0.0
+    await ensure_away(conn)
 
 
 def _log(*parts: Any) -> None:

@@ -4,10 +4,10 @@ set -euo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/go-live.sh"
 T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT
 R="$T/larmor"; W="$T/larmor-worktrees"
-git init -q -b phone/live "$R"; git -C "$R" config user.email t@t; git -C "$R" config user.name t
+git init -q -b main "$R"; git -C "$R" config user.email t@t; git -C "$R" config user.name t
 echo a >"$R/a"; git -C "$R" add a; git -C "$R" commit -qm one
 fail() { echo "FAIL: $*"; exit 1; }
-mk() { git -C "$R" worktree add -q -b "$1" "$W/$1" phone/live; echo "$1" >"$W/$1/$1.txt"; git -C "$W/$1" add .; git -C "$W/$1" commit -qm "$1"; }
+mk() { git -C "$R" worktree add -q -b "$1" "$W/$1" main; echo "$1" >"$W/$1/$1.txt"; git -C "$W/$1" add .; git -C "$W/$1" commit -qm "$1"; }
 export LARMOR_MAIN="$R"
 # landed, with node_modules symlink: ff + removed, branch kept
 mk good; ln -s /tmp "$W/good/node_modules"

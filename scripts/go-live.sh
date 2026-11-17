@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Go live for Larmor: fast-forward phone/live to <branch>, then remove that branch's worktree.
+# Go live for Larmor: fast-forward main to <branch>, then remove that branch's worktree.
 # Never pushes, never deletes the branch, never restarts voice (restart it by hand).
 #
 #   scripts/go-live.sh <branch>
 #
-# The main checkout must be on phone/live and clean. The worktree under ../larmor-worktrees/<branch> is removed
-# only when the branch is an ancestor of phone/live afterwards. Untracked symlinks and regenerable ignored paths
+# The main checkout must be on main and clean. The worktree under ../larmor-worktrees/<branch> is removed
+# only when the branch is an ancestor of main afterwards. Untracked symlinks and regenerable ignored paths
 # (node_modules, dist, build, .venv*, __pycache__, *.log, .yarn/cache) are forced past. Any other untracked, ignored or modified file keeps the worktree, and the output says so.
 set -euo pipefail
 
 MAIN="${LARMOR_MAIN:-$HOME/Development/SideProjects/larmor}"
-LIVE=phone/live
+LIVE="${LARMOR_LIVE:-main}"
 
 die() { echo "go-live: $*" >&2; exit 1; }
 

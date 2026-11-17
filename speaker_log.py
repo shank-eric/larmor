@@ -60,6 +60,16 @@ or windows off) drops a turn with under `noisy_min_s` (default 0.8, 0 to 3) of s
 soon after the agent spoke, and scores the rest against the threshold plus `noisy_threshold_add` (default 0.05,
 0 to 0.3), ignoring `min_s`. Bad values of the two keys take the defaults. A turn with no score (no voiceprint)
 still passes. Windowed turns, barge-in checks and the burst guard are unchanged.
+Stray windows (`stray_s`, default 0 = off, 0 to 3; `stray_margin`, default 0.10, 0 to 0.3; bad values take the defaults): one TV
+window scoring just over the threshold makes its slots the user's, and the unscored quiet tail after it is never cut. With
+`stray_s` above 0, plan_turn relabels a run of consecutive "user" slots as "other" when the run is at most `stray_s` long, no
+window labelled "user" in it scores `threshold + stray_margin` or more, and the nearest slot on at least one side (quiet slots skipped)
+is "other" with only "other" or the turn's edge on the other side, and one such "other" slot scores `threshold - stray_margin`
+or less (dips of the user's own voice just under the threshold are not a TV). Unknown slots (treated as the user's) and quiet slots end a run
+and are never part of one, so a stray next to an unknown is kept; a turn with no "other" slot is untouched. Cluster-labelled
+windows count on their score. Risk: a soft word of the user's at 0.33 to 0.43 at the start or end of a turn, next to a TV, is cut
+(barge-in checks don't use plan_turn). A stray is cut only with a clear TV slot (score at most `threshold - stray_margin`) beside it,
+so the user's own scores dipping just under the threshold are left alone. Check any non-zero values by replaying the logged windows first.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -113,6 +123,9 @@ NOISY_MIN_S = 0.8                 # noisy room: a whole-turn with less speech th
 NOISY_MIN_S_MAX = 3.0
 NOISY_THRESHOLD_ADD = 0.05        # noisy room: added to the whole-turn threshold (`noisy_threshold_add`)
 NOISY_THRESHOLD_ADD_MAX = 0.3
+STRAY_S_MAX = 3.0                 # `stray_s` (0 = off) can't be set above this
+STRAY_MARGIN = 0.10               # a stray run's best user score is under threshold + this (`stray_margin`)
+STRAY_MARGIN_MAX = 0.3
 DROP_MIN_S = 1.5                  # the shortest run of non-user voice that is cut (`drop_min_s`)
 CUT_PAD_S = 0.25                  # a cut starts and ends this far inside the non-user run...
 CUT_SNAP_S = 0.3                  # ...then moves to the quietest frame within this much
@@ -274,7 +287,7 @@ class SpeakerLog:
         return line
 
     def gate_config(self) -> dict:
-        """{mode, threshold (override or None), barge_threshold, min_s, room, noisy_min_s, noisy_threshold_add}. The environment wins over
+        """{mode, threshold (override or None), barge_threshold, min_s, room, noisy_min_s, noisy_threshold_add, stray_s, stray_margin}. The environment wins over
         speaker-gate.json for mode and threshold. The file is reread on every call, so the gate can
         be switched without restarting the ear. Bad values fall back to the defaults."""
         try:
@@ -313,6 +326,12 @@ class SpeakerLog:
         room = room.strip().lower() if isinstance(room, str) else "quiet"
         noisy_min_s = number(body.get("noisy_min_s"), NOISY_MIN_S)
         noisy_add = number(body.get("noisy_threshold_add"), NOISY_THRESHOLD_ADD)
+        stray_s = number(body.get("stray_s"), 0.0)
+        stray_margin = number(body.get("stray_margin"), STRAY_MARGIN)
+        if not 0 <= stray_s <= STRAY_S_MAX:
+            stray_s = 0.0 if not stray_s >= 0 else STRAY_S_MAX
+        if not 0 <= stray_margin <= STRAY_MARGIN_MAX:
+            stray_margin = STRAY_MARGIN if not stray_margin >= 0 else STRAY_MARGIN_MAX
         if not 0 <= noisy_min_s <= NOISY_MIN_S_MAX:     # nan fails the test too
             noisy_min_s = NOISY_MIN_S if not noisy_min_s >= 0 else NOISY_MIN_S_MAX
         if not 0 <= noisy_add <= NOISY_THRESHOLD_ADD_MAX:
@@ -321,6 +340,8 @@ class SpeakerLog:
                 "room": room if room in ROOMS else "quiet",
                 "noisy_min_s": noisy_min_s,
                 "noisy_threshold_add": noisy_add,
+                "stray_s": stray_s,
+                "stray_margin": stray_margin,
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
                 "short_s": short_s,
@@ -626,12 +647,13 @@ class SpeakerLog:
                 feed = clusters.pop("feed", None)
         probs = list(probs[:n])
         plan = plan_turn(n, windows.hop, listed, probs, windows.threshold, windows.drop_min_s, windows.frame,
-                         cut_end=on_other)
+                         cut_end=on_other, stray_s=windows.stray_s, stray_margin=windows.stray_margin)
         if plan is None:
             return {"text": transcribe(audio), "fallback": True, "audio": audio}
         if clusters is not None and "print_listed" in clusters:     # shadow: what the print would do
             shadow = plan_turn(n, windows.hop, clusters.pop("print_listed"), probs, windows.threshold,
-                               windows.drop_min_s, windows.frame, cut_end=on_other)
+                               windows.drop_min_s, windows.frame, cut_end=on_other,
+                               stray_s=windows.stray_s, stray_margin=windows.stray_margin)
             if shadow is not None and (shadow["outcome"], shadow["keep"]) != (plan["outcome"], plan["keep"]):
                 would = {"outcome": shadow["outcome"], "kept_s": shadow["kept_s"]}
         frame = windows.frame
@@ -1199,7 +1221,52 @@ def _label(score, threshold):
     return "user" if score >= threshold else "other"
 
 
-def plan_turn(n_frames, hop, windows, probs, threshold, drop_min_s=DROP_MIN_S, frame=512, cut_end=False):
+def _relabel_strays(labels, best_user, slot_scores, stray_s, ceiling, clear, slot_s):
+    """plan_turn's stray pass, in place on `labels`: a run of consecutive "user" slots at most `stray_s`
+    long whose best user-window score is under `ceiling`, with "other" (quiet slots skipped) on at
+    least one side and "other" or the turn's edge on the other, becomes "other". At least one of the
+    "other" neighbours must also be clearly so: its slot score at most `clear`. Two ambiguous
+    neighbours (the user's own scores dipping under the threshold) don't make a stray."""
+    seen = list(labels)                 # every run is judged against the labels before any is relabelled
+
+    def beyond(index, step):
+        index += step
+        while 0 <= index < len(seen) and seen[index] == QUIET:
+            index += step
+        return index
+
+    def label_at(index):
+        return seen[index] if 0 <= index < len(seen) else None      # None: the turn's edge
+
+    runs, index = [], 0
+    while index < len(seen):
+        if seen[index] != "user":
+            index += 1
+            continue
+        end = index
+        while end < len(seen) and seen[end] == "user":
+            end += 1
+        runs.append((index, end))
+        index = end
+    for index, end in runs:
+        at_before, at_after = beyond(index, -1), beyond(end - 1, 1)
+        before, after = label_at(at_before), label_at(at_after)
+        if (end - index) * slot_s > stray_s + 1e-9 or "other" not in (before, after):
+            continue
+        if before not in (None, "other") or after not in (None, "other"):
+            continue
+        if not any(label == "other" and slot_scores[at] is not None and slot_scores[at] <= clear
+                   for label, at in ((before, at_before), (after, at_after))):
+            continue
+        scores = [score for score in best_user[index:end] if score is not None]
+        if not scores or max(scores) >= ceiling:
+            continue
+        for k in range(index, end):
+            labels[k] = "other"
+
+
+def plan_turn(n_frames, hop, windows, probs, threshold, drop_min_s=DROP_MIN_S, frame=512, cut_end=False,
+              stray_s=0.0, stray_margin=STRAY_MARGIN):
     """Split one turn of `n_frames` frames by its windows. `windows` is [(start, size, score)] in
     frames, score a float, QUIET or UNKNOWN, optionally with a fourth field: the window's label
     ("user" or "other") when clusters decided it, used in place of the threshold. None means
@@ -1216,25 +1283,42 @@ def plan_turn(n_frames, hop, windows, probs, threshold, drop_min_s=DROP_MIN_S, f
     kept audio starts CUT_PAD_S inside the run and moves to the quietest frame within CUT_SNAP_S.
     With cut_end (the turn ended on other voices), the run at the very end is cut whatever its
     length. Outcome: "drop" when no slot is the user's (or unknown), "pass" when nothing is cut,
-    else "split"."""
+    else "split".
+
+    `stray_s` above 0 (seconds) relabels a stray "user" run as "other" before the cut loop. A run is
+    consecutive "user" slots only: other, quiet and unknown slots end it, and unknown slots (the
+    user's) are never relabelled. It is relabelled when it is at most `stray_s` long, the best score
+    among the windows labelled "user" in it (cluster labels count, on their score) is under
+    `threshold + stray_margin`, and, skipping quiet slots, the slot on at least one side is "other"
+    and the other side is "other" or the turn's edge (a run next to the user's or an unknown slot is
+    kept). One of the "other" neighbours must be clearly so, its slot score at most
+    `threshold - stray_margin`: the user's own scores dipping just under the threshold are not a TV. The relabelled slots show as "other" in `slots`. A soft word of the user's in that score
+    band at a turn's start or end, next to other voices, is cut with it. 0 is today's behaviour."""
     fs = frame / SAMPLE_RATE
     if n_frames <= 0 or not any(w[0] + w[1] <= n_frames for w in windows):
         return None
-    slots = []
+    slots, best_user = [], []
     for k in range(int(math.ceil(n_frames / hop))):
         lo, hi = k * hop, min(n_frames, (k + 1) * hop)
         covering = [w for w in windows if min(hi, w[0] + w[1]) - max(lo, w[0]) >= (hi - lo) / 2.0]
         cover = [w[2] for w in covering]
         numbers = [score for score in cover if isinstance(score, float)]
+        user_scores = []
         if not cover or UNKNOWN in cover:
             slots.append((lo, hi, UNKNOWN, max(numbers) if numbers else None))
         elif numbers:
-            labels = [w[3] if len(w) > 3 and w[3] else _label(w[2], threshold)
-                      for w in covering if isinstance(w[2], float)]
-            slots.append((lo, hi, "user" if "user" in labels else "other", max(numbers)))
+            scored = [w for w in covering if isinstance(w[2], float)]
+            window_labels = [w[3] if len(w) > 3 and w[3] else _label(w[2], threshold) for w in scored]
+            user_scores = [w[2] for w, label in zip(scored, window_labels) if label == "user"]
+            slots.append((lo, hi, "user" if "user" in window_labels else "other", max(numbers)))
         else:
             slots.append((lo, hi, QUIET, None))
+        best_user.append(max(user_scores) if user_scores else None)
     labels = [slot[2] for slot in slots]
+    if stray_s > 0 and "other" in labels:
+        _relabel_strays(labels, best_user, [slot[3] for slot in slots], stray_s, threshold + stray_margin,
+                        threshold - stray_margin, hop * fs)
+        slots = [(slot[0], slot[1], labels[index], slot[3]) for index, slot in enumerate(slots)]
     if "other" not in labels and "user" not in labels and UNKNOWN not in labels:
         return None                     # nothing voiced was scored
     if "other" not in labels:
@@ -1419,6 +1503,8 @@ class TurnWindows:
         self.frame = frame
         self.config = config or speaker.gate_config()
         self.drop_min_s = self.config["drop_min_s"]
+        self.stray_s = self.config.get("stray_s", 0.0)
+        self.stray_margin = self.config.get("stray_margin", STRAY_MARGIN)
         self.cluster = bool(self.config.get("cluster"))
         self.cluster_threshold = self.config.get("cluster_threshold", CLUSTER_THRESHOLD)
         self.cluster_link = self.config.get("cluster_link", CLUSTER_LINK)
@@ -1523,11 +1609,13 @@ class TurnWindows:
                 return 0.0
             return (self.end - run_start) * self.frame / SAMPLE_RATE
 
-    def listed(self, n_frames: int, tail_audio=None, vectors=None, live=False):
+    def listed(self, n_frames: int, tail_audio=None, vectors=None, live=False, quiet_tail=False):
         """[(start, size, score)] relative to the current front, for the windows that end within
         the first n_frames. With tail_audio (the turn's audio), the part after the last full window
         is scored too, here on the caller's thread. A `vectors` dict is filled with each scored
-        window's embedding by relative start. With live, each window carries its live label."""
+        window's embedding by relative start. With live, each window carries its live label. With quiet_tail
+        and no tail_audio, a tail with too little voice to score is still listed, as QUIET (no embedding, so
+        cheap), as the audio would give it; a voiced tail stays unlisted."""
         with self.lock:
             listed = [(start - self.offset, self.size, score) + ((self._label(score, start),) if live else ())
                       for start, score in sorted(self.scores.items())
@@ -1536,11 +1624,13 @@ class TurnWindows:
                 vectors.update((start - self.offset, vector) for start, vector in self.vectors.items()
                                if start + self.size - self.offset <= n_frames)
         covered = max((w[0] + w[1] for w in listed), default=0)
-        if tail_audio is not None and n_frames - covered > 0 and n_frames >= self.size:
+        if (tail_audio is not None or quiet_tail) and n_frames - covered > 0 and n_frames >= self.size:
             lo = n_frames - self.size
             voiced = sum(1 for q in self.probs[lo:n_frames] if q >= VOICED_P) * self.frame / SAMPLE_RATE
             if voiced < WINDOW_MIN_VOICE_S:
                 score = QUIET
+            elif tail_audio is None:
+                return listed
             else:
                 score, embed_ms, vector = self.speaker.window_embed(tail_audio[lo * self.frame: n_frames * self.frame])
                 if embed_ms is not None:
@@ -1588,8 +1678,10 @@ class TurnWindows:
         """The audio without the non-user runs found so far, the one at the end however short (no
         waiting, no tail): while other voices go on, Smart Turn judges the user's own words."""
         n = len(audio) // self.frame
-        plan = plan_turn(n, self.hop, self.listed(n, live=self.cluster), self.probs[:n], self.threshold,
-                         self.drop_min_s, self.frame, cut_end=True)
+        listed = self.listed(n, live=self.cluster, quiet_tail=self.stray_s > 0)     # off: no tail, as before
+        plan = plan_turn(n, self.hop, listed, self.probs[:n], self.threshold,
+                         self.drop_min_s, self.frame, cut_end=True, stray_s=self.stray_s,
+                         stray_margin=self.stray_margin)
         if plan is None or plan["outcome"] != "split":
             return audio
         return np.concatenate([audio[lo * self.frame: hi * self.frame] for lo, hi in plan["keep"]])

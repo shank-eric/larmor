@@ -229,7 +229,7 @@ class FakeSpeaker:
     def decide(self, windows, audio, probs, stt, on_other=False):
         return {"text": "hello", "emit": True, "audio": audio, "wall": time.time(), "job": None}
 
-    def gate(self, audio, wall, text=""):
+    def gate(self, audio, wall, text="", interrupted=False):
         return True
 
     def burst_drop(self, audio, wall, text="", agent_gap=None):

@@ -40,7 +40,7 @@ class MenuLayoutTests(unittest.TestCase):
                   for item in app.menu.values()]
         self.assertEqual(titles, [
             "Starting engine…",
-            "---", "Start voice in last session", "Start voice", "Pause voice", "Stop voice", "Stop engine",
+            "---", "Start voice in last session", "Start voice", "Pause voice", "Stop voice", "Stop engine", "Turn on noisy room",
             "---", "Phone",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
@@ -53,6 +53,27 @@ class MenuLayoutTests(unittest.TestCase):
             "---", "Away: off", "Turn on phone mode", "Stop phone bridge",
         ])
 
+
+    def test_the_room_item_flips_the_file_and_its_title_follows(self):
+        import tempfile
+        import room_ctl
+        saved = (larmor_menubar.Engine.start, rumps.Timer, room_ctl.BASE)
+        larmor_menubar.Engine.start = lambda engine: None
+        rumps.Timer = NoTimer
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        room_ctl.BASE = Path(tmp.name)                  # never the real ~/.larmor
+        try:
+            app = larmor_menubar.App()
+            self.assertEqual(app.room_item.title, "Turn on noisy room")
+            app.on_room_toggle(None)
+            self.assertEqual(room_ctl.read_room(), "noisy")
+            self.assertEqual(app.room_item.title, "Turn off noisy room")
+            (Path(tmp.name) / "speaker-gate.json").write_text('{"room": "quiet"}')    # set elsewhere
+            app.refresh_room()
+            self.assertEqual(app.room_item.title, "Turn on noisy room")
+        finally:
+            larmor_menubar.Engine.start, rumps.Timer, room_ctl.BASE = saved
 
     def test_start_voice_rows_on_a_fresh_menu(self):
         # the first redraw clears an item that has no submenu yet: rumps' clear() fails on that

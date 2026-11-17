@@ -54,6 +54,12 @@ agent finishing its speech is a reply and always passes (logged as "keep short t
 number turns the guard off (logged once): a bad setting keeps turns. The short turns it drops are the tails
 of a TV burst. Longer turns, barge-ins and phone turns are not touched, and a burst-guard drop does not start a window of its own. Each one is an ear-log
 "speaker gate: DROP short turn" line with the seconds since the last cut and what it was.
+Noisy room (`"room": "noisy"` in speaker-gate.json, default "quiet", reread on every turn so it switches
+without a restart; app/room_ctl.py and the menu bar toggle it): the whole-turn gate (turns under one window,
+or windows off) drops a turn with under `noisy_min_s` (default 0.8, 0 to 3) of speech without scoring it, however
+soon after the agent spoke, and scores the rest against the threshold plus `noisy_threshold_add` (default 0.05,
+0 to 0.3), ignoring `min_s`. Bad values of the two keys take the defaults. A turn with no score (no voiceprint)
+still passes. Windowed turns, barge-in checks and the burst guard are unchanged.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
 are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
@@ -102,6 +108,11 @@ SHORT_MAX_S = 1.5                 # nor is `short_s`: the guard only ever holds 
 SHORT_REPLY_S = 6.0               # a short turn starting this soon after the agent stopped talking passes (`short_reply_s`)
 SHORT_REPLY_MAX_S = 15.0
 SHORT_TV_S = 10.0                 # burst guard: a short turn this soon after other voices were cut is dropped (`short_tv_s`, 0 = off)
+ROOMS = ("quiet", "noisy")        # `room` in speaker-gate.json: noisy is the stricter whole-turn gate
+NOISY_MIN_S = 0.8                 # noisy room: a whole-turn with less speech than this is dropped unscored (`noisy_min_s`)
+NOISY_MIN_S_MAX = 3.0
+NOISY_THRESHOLD_ADD = 0.05        # noisy room: added to the whole-turn threshold (`noisy_threshold_add`)
+NOISY_THRESHOLD_ADD_MAX = 0.3
 DROP_MIN_S = 1.5                  # the shortest run of non-user voice that is cut (`drop_min_s`)
 CUT_PAD_S = 0.25                  # a cut starts and ends this far inside the non-user run...
 CUT_SNAP_S = 0.3                  # ...then moves to the quietest frame within this much
@@ -263,7 +274,7 @@ class SpeakerLog:
         return line
 
     def gate_config(self) -> dict:
-        """{mode, threshold (override or None), barge_threshold, min_s}. The environment wins over
+        """{mode, threshold (override or None), barge_threshold, min_s, room, noisy_min_s, noisy_threshold_add}. The environment wins over
         speaker-gate.json for mode and threshold. The file is reread on every call, so the gate can
         be switched without restarting the ear. Bad values fall back to the defaults."""
         try:
@@ -298,7 +309,18 @@ class SpeakerLog:
         short_tv_s = self._guard_number(body, "short_tv_s", SHORT_TV_S, SHORT_TV_MAX_S)
         short_reply_s = self._reply_number(body)
         idle_h = number(body.get("other_print_idle_h"), OTHER_IDLE_H)
+        room = body.get("room")
+        room = room.strip().lower() if isinstance(room, str) else "quiet"
+        noisy_min_s = number(body.get("noisy_min_s"), NOISY_MIN_S)
+        noisy_add = number(body.get("noisy_threshold_add"), NOISY_THRESHOLD_ADD)
+        if not 0 <= noisy_min_s <= NOISY_MIN_S_MAX:     # nan fails the test too
+            noisy_min_s = NOISY_MIN_S if not noisy_min_s >= 0 else NOISY_MIN_S_MAX
+        if not 0 <= noisy_add <= NOISY_THRESHOLD_ADD_MAX:
+            noisy_add = NOISY_THRESHOLD_ADD if not noisy_add >= 0 else NOISY_THRESHOLD_ADD_MAX
         return {"mode": mode if mode in GATE_MODES else "off", "threshold": number(threshold, None),
+                "room": room if room in ROOMS else "quiet",
+                "noisy_min_s": noisy_min_s,
+                "noisy_threshold_add": noisy_add,
                 "barge_threshold": number(body.get("barge_threshold"), BARGE_THRESHOLD),
                 "min_s": min_s if min_s >= 0 else SHADOW_MIN_SPEECH_S,
                 "short_s": short_s,
@@ -403,14 +425,24 @@ class SpeakerLog:
             self.log("speaker gate: burst guard failed, keeping the turn:", e)
             return False
 
-    def gate(self, audio: np.ndarray, wall_clock: float, text: str = "") -> bool:
+    def gate(self, audio: np.ndarray, wall_clock: float, text: str = "", interrupted: bool = False) -> bool:
         """Embed this Mac-mic turn now and log the decision. False means drop it: it had `min_s`
-        or more of speech and scored under the threshold. Anything that goes wrong is True."""
+        or more of speech and scored under the threshold. Anything that goes wrong is True.
+        `interrupted`: a barge-in already stopped the agent's speech, so the noisy room's short-turn drop
+        is skipped (the turn is still scored like any other)."""
         mode, _ = self.gate_settings()
+        noisy = {}      # the noisy-room rule, from one read of the file for this whole decision
         result = {}
 
         def work():
             try:
+                config = self.gate_config()
+                if config["room"] == "noisy" and self._load_voiceprint() is not None:   # nothing to score against: pass
+                    noisy.update(min_s=config["noisy_min_s"], add=config["noisy_threshold_add"])
+                    speech_s = len(trim_quiet(audio)) / SAMPLE_RATE
+                    if speech_s < noisy["min_s"] and not interrupted:
+                        result["short_s"] = speech_s        # dropped unscored: no line, no embedding to log
+                        return
                 result["line"] = self.line(audio, wall_clock)
             except Exception as e:  # noqa: BLE001
                 result["error"] = e
@@ -421,6 +453,10 @@ class SpeakerLog:
         if worker.is_alive() or "error" in result:
             self.log("speaker gate: pass (fail open: %s)" % (result.get("error") or "embedding took too long"))
             return True
+        if "short_s" in result:
+            self.log("speaker gate: DROP short turn %.1f s, noisy room (needs %g s)%s"
+                     % (result["short_s"], noisy["min_s"], " " + repr(text[:80]) if text else ""))
+            return False
         line = result.get("line")
         if line is None:
             self.log("speaker gate: pass (under %.1f s of speech)" % MIN_SECONDS)
@@ -430,8 +466,14 @@ class SpeakerLog:
             self.log("speaker gate: pass (no voiceprint)")
             self._finish(line, mode)
             return True
-        drop = not line["would_pass"]
-        line["gate"] = "drop" if drop else ("short" if line["speech_s"] < line["min_s"] else "pass")
+        if noisy:       # replaces `would_pass` and `min_s`: every scored turn needs the raised threshold
+            line["threshold"] = round(line["threshold"] + noisy["add"], 4)
+            line["room"] = "noisy"
+            drop = not line["score"] >= line["threshold"]
+            line["gate"] = "drop" if drop else "pass"
+        else:
+            drop = not line["would_pass"]
+            line["gate"] = "drop" if drop else ("short" if line["speech_s"] < line["min_s"] else "pass")
         if drop:
             line["text"] = text
         self.log("speaker gate: %s %.1f s score %.2f threshold %.2f%s"

@@ -4,10 +4,10 @@ out to. Run from the Larmor checkout with Larmor's own Python (the menu bar's .v
     .venv-app/bin/python app/voice_ctl.py <command>        (or: python -m app.voice_ctl <command>)
 
 Commands: status, pause, resume, stop, start [session id], phone-on, phone-off, bridge-stop,
-log [--since TS] [--limit N] [--session ID].
+room-quiet, room-noisy, log [--since TS] [--limit N] [--session ID].
 
 Prints exactly one JSON line and exits 0 once it has printed it:
-    {"ok": bool, "why": str, "away": bool, "bridge": bool,
+    {"ok": bool, "why": str, "away": bool, "bridge": bool, "room": "quiet"|"noisy",
      "voice": {"on": bool, "paused": bool, "session_id": str|null,
                "since": float|null, "last_listen": float|null, "last_speak": float|null,
                "name": str|null,
@@ -39,6 +39,10 @@ An unknown command or bad arguments exit 2 with usage and no JSON.
   phone-off        phone's "I'm back": replies move to the Mac
   bridge-stop      phone mode off first if it is on, then the bridge stops; waits up to 3 s for
                    it to be gone, so "bridge" is the real state afterwards
+  room-quiet       the speaker gate's room back to quiet (the `room` key in speaker-gate.json)
+  room-noisy       the stricter noisy-room gate for TV or radio: short clips are dropped and the
+                   threshold is raised (see speaker_log). Both take effect on the next turn, no restart.
+                   ok false with a reason if speaker-gate.json isn't a JSON object (left alone).
   log              what was said lately, as one line:
                        {"ok": bool, "why": str, "lines": [line, ...]}
                    a line is {"kind": "spoken", "at", "text", "id", "session_id": str|null, "status",
@@ -68,10 +72,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import away_menu  # noqa: E402
 import phone_contracts  # noqa: E402
+import room_ctl  # noqa: E402
 import voice_start  # noqa: E402
 from phone_bridge import PhoneBridge  # noqa: E402
 
-COMMANDS = ("status", "pause", "resume", "stop", "start", "phone-on", "phone-off", "bridge-stop", "log")
+COMMANDS = ("status", "pause", "resume", "stop", "start", "phone-on", "phone-off", "bridge-stop", "room-quiet", "room-noisy", "log")
 MENU_BAR_WAIT_S = 2.0       # phone-on: how long the menu bar gets to start the bridge itself
 BRIDGE_WAIT_S = 10.0
 BRIDGE_STOP_WAIT_S = 3.0
@@ -158,6 +163,8 @@ def run(command: str, base=None, bridge=None, sleep=time.sleep, arg=None) -> dic
         why = phone_on(bridge, base, sleep)
     elif command == "phone-off":
         away_menu.end_away(base)
+    elif command in ("room-quiet", "room-noisy"):
+        why = room_ctl.set_room(command.split("-")[1], base)
     elif command == "bridge-stop":
         away_menu.stop_bridge(bridge, base)
         if not _wait(lambda: not bridge.running, BRIDGE_STOP_WAIT_S, sleep):   # SIGINT returns first
@@ -176,6 +183,7 @@ def state(bridge, base=None, why: str = "") -> dict:
     return {"ok": not why, "why": why,
             "away": bool(get(lambda: phone_contracts.read_away(base)["on"], False)),
             "bridge": bool(get(lambda: bridge.running, False)),
+            "room": get(lambda: room_ctl.read_room(base), "quiet"),
             "voice": {"on": bool(voice["on"]), "paused": bool(voice["paused"]),
                       "session_id": voice.get("session_id") if voice["on"] else None,
                       "since": get(lambda: _session_time(base, "since"), None),

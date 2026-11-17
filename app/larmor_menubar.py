@@ -21,6 +21,7 @@ import rumps
 import away_menu
 import phone_contracts
 import phone_menu
+import room_ctl
 import voice_start
 from bridge_auto import AwayAutostart
 from phone_bridge import PhoneBridge
@@ -139,6 +140,7 @@ class App(rumps.App):
         self.start_checked = 0.0
         self.pause = rumps.MenuItem("Pause voice", callback=self.on_pause)
         self.stop_voice = rumps.MenuItem("Stop voice", callback=self.on_stop_voice)
+        self.room_item = rumps.MenuItem(room_ctl.toggle_title("quiet"), callback=self.on_room_toggle)
         self.stopping = False                      # a Stop voice is in flight (it waits up to 3 s off this thread)
         self.notices = []                          # (title, why) from worker threads, posted by refresh on the main thread
         self.bridge = PhoneBridge()
@@ -154,7 +156,7 @@ class App(rumps.App):
                      self.away_status, self.away_toggle, self.bridge_item):
             self.phone_menu.add(rumps.separator if item is None else item)
         self.menu = [self.status,                                  # what Larmor is doing
-                     None, self.resume, self.start_voice, self.pause, self.stop_voice, self.toggle,   # voice
+                     None, self.resume, self.start_voice, self.pause, self.stop_voice, self.toggle, self.room_item,   # voice
                      None, self.phone_menu,                         # phone: pairing, Away, bridge
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
@@ -194,6 +196,7 @@ class App(rumps.App):
         if voice["on"]:
             self.resume_row = None                 # its row is up to 4 s old: voice may have just come on
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
+        self.refresh_room()
         self.hide(self.bridge_item, not bridge_running)
         self.away_status.title = away_menu.status_line(away, bridge_running)
         self.away_toggle.title = away_menu.toggle_title(away["on"])
@@ -209,6 +212,15 @@ class App(rumps.App):
                 rumps.notification("Larmor", "Ready", "Voice mode is ready. Type /larmor in your agent.")
             except RuntimeError as e:                  # no Info.plist next to the venv's python
                 print(f"ready notification failed: {e}", file=sys.stderr, flush=True)
+
+    def refresh_room(self):
+        self.room_item.title = room_ctl.toggle_title(room_ctl.read_room())
+
+    def on_room_toggle(self, _):
+        why = room_ctl.toggle()
+        if why:
+            rumps.alert("Room setting didn't change", why)
+        self.refresh_room()
 
     def hide(self, item, hidden: bool):
         try:

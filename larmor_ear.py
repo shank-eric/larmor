@@ -1338,11 +1338,11 @@ def main():
     barge = Barge(None if speaker is None else
                   (lambda audio_, voice_s: speaker.barge_check(audio_, voice_s, time.time())))
 
-    def gate_passes(text, audio_, wall_end):
+    def gate_passes(text, audio_, wall_end, interrupted=False):
         """The speaker gate (LARMOR_SPEAKER_GATE): False when this turn is not the user's voice."""
         if not text or not gate_active():
             return True
-        if speaker.gate(audio_, wall_end, text):
+        if speaker.gate(audio_, wall_end, text, interrupted):
             return True
         log(f"Mac-mic turn dropped, not the user's voice: {text[:60]!r}")
         return False
@@ -1358,7 +1358,7 @@ def main():
                     audio_, wall_end, text, turn_start(wall_end, len(audio_), t_speech) - mouth.play_until):
                 log(f"Mac-mic turn dropped, burst guard: {text[:60]!r}")
                 return False
-            if gated and not checked and not gate_passes(text, audio_, wall_end):
+            if gated and not checked and not gate_passes(text, audio_, wall_end, interrupted):
                 return False
             voice.release()                          # a reply to this turn must not wait on the segment
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,

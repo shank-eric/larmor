@@ -20,7 +20,7 @@ import phone_contracts as pc  # noqa: E402
 import voice_ctl  # noqa: E402
 from test_away_menu import FakeBridge  # noqa: E402
 
-KEYS = {"ok", "why", "away", "bridge", "voice"}
+KEYS = {"ok", "why", "away", "bridge", "room", "voice"}
 EXTRAS = {"since": None, "last_listen": None, "last_speak": None, "name": None, "last_voice": None}
 
 
@@ -62,7 +62,7 @@ class RunTests(Env):
     def test_status_shape(self):
         out = self.run_cmd("status")
         self.assertEqual(set(out), KEYS)
-        self.assertEqual(out, {"ok": True, "why": "", "away": False, "bridge": False,
+        self.assertEqual(out, {"ok": True, "why": "", "away": False, "bridge": False, "room": "quiet",
                                "voice": voice(False, False, None)})
 
     def test_status_carries_the_voice_session_id_only_while_voice_is_on(self):
@@ -209,6 +209,35 @@ class RunTests(Env):
                 raise RuntimeError("no")
         out = voice_ctl.state(Broken(), self.base, "boom")
         self.assertEqual((out["ok"], out["why"], out["bridge"], out["away"]), (False, "boom", False, False))
+        self.assertEqual(out["room"], "quiet")
+        with mock.patch.object(voice_ctl.room_ctl, "read_room", side_effect=RuntimeError("no")):
+            self.assertEqual(voice_ctl.state(Broken(), self.base)["room"], "quiet")
+
+    def test_room_noisy_then_room_quiet_write_the_key_and_keep_the_rest(self):
+        gate = self.base / "speaker-gate.json"
+        gate.write_text(json.dumps({"mode": "on", "min_s": 0.5}))
+        out = self.run_cmd("room-noisy")
+        self.assertEqual((out["ok"], out["why"], out["room"]), (True, "", "noisy"))
+        self.assertEqual(json.loads(gate.read_text()), {"mode": "on", "min_s": 0.5, "room": "noisy"})
+        self.assertEqual(self.run_cmd("status")["room"], "noisy")
+        out = self.run_cmd("room-quiet")
+        self.assertEqual((out["ok"], out["room"]), (True, "quiet"))
+        self.assertEqual(json.loads(gate.read_text()), {"mode": "on", "min_s": 0.5, "room": "quiet"})
+
+    def test_room_noisy_with_a_file_that_is_not_json_says_why_and_leaves_it(self):
+        gate = self.base / "speaker-gate.json"
+        gate.write_text('{"mode": "on",')
+        out = self.run_cmd("room-noisy")
+        self.assertFalse(out["ok"])
+        self.assertIn("left alone", out["why"])
+        self.assertEqual(gate.read_text(), '{"mode": "on",')
+
+    def test_usage_lists_the_room_commands(self):
+        self.assertIn("room-quiet", voice_ctl.COMMANDS)
+        self.assertIn("room-noisy", voice_ctl.COMMANDS)
+        with mock.patch("sys.stderr") as err:
+            self.assertEqual(voice_ctl.main(["voice_ctl.py", "nope"]), 2)
+        self.assertIn("room-noisy", "".join(c.args[0] for c in err.write.call_args_list))
 
 
 def jsonl(path, records, raw=()):

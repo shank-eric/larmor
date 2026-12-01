@@ -72,8 +72,9 @@ windows count on their score. Risk: a soft word of the user's at 0.33 to 0.43 at
 so the user's own scores dipping just under the threshold are left alone. Check any non-zero values by replaying the logged windows first.
 Without the gate, nothing is dropped or changed: turns reach the agent exactly as before. Unless save_audio is on, no audio is kept,
 only the 256 numbers per turn, in a file only the user can read (mode 600). Phone turns
-are not logged (only the Mac mic hears the room). LARMOR_SPEAKER_LOG=0 turns it off, and
-it stays off when the model file is missing.
+are not logged (only the Mac mic hears the room). The log (and the 26 MB model load) is off unless the
+gate is on, or LARMOR_SPEAKER_LOG=1 forces it; LARMOR_SPEAKER_LOG=0 turns it off, and it stays off when
+the model file is missing. start() reads the gate mode once, so turning the gate on needs a voice restart.
 
 Features: Kaldi-style 80-bin log mel filterbank (25 ms frames, 10 ms shift, Povey window,
 no dither), the input WeSpeaker was trained on, then the mean over time is subtracted.
@@ -288,8 +289,10 @@ class SpeakerLog:
 
     def gate_config(self) -> dict:
         """{mode, threshold (override or None), barge_threshold, min_s, room, noisy_min_s, noisy_threshold_add, stray_s, stray_margin}. The environment wins over
-        speaker-gate.json for mode and threshold. The file is reread on every call, so the gate can
-        be switched without restarting the ear. Bad values fall back to the defaults."""
+        speaker-gate.json for mode and threshold. The file is reread on every call, so the mode and
+        threshold can be changed without restarting the ear, but only while the speaker log is
+        running: start() skips it unless the mode is on/away or LARMOR_SPEAKER_LOG=1 forces it, so
+        turning the gate on from off needs a voice restart. Bad values fall back to the defaults."""
         try:
             body = json.loads((self.home / GATE_FILE).read_text())
             if not isinstance(body, dict):
@@ -1734,9 +1737,28 @@ class TurnWindows:
         return sum(1 for q in self.probs if q >= threshold) * self.frame / SAMPLE_RATE
 
 
+def gate_mode(base=None) -> str:
+    """The gate mode as gate_config reads it (LARMOR_SPEAKER_GATE, else speaker-gate.json), "off" when unset."""
+    mode = os.getenv("LARMOR_SPEAKER_GATE")
+    if mode is None:
+        try:
+            body = json.loads((phone_contracts.home(base) / GATE_FILE).read_text())
+            mode = body.get("mode") if isinstance(body, dict) else None
+        except (OSError, ValueError):
+            mode = None
+    mode = (mode if isinstance(mode, str) else "off").strip().lower()
+    return mode if mode in GATE_MODES else "off"
+
+
 def start(base=None, log=print):
-    """The ear's SpeakerLog, or None when it's turned off or can't load."""
-    if os.getenv("LARMOR_SPEAKER_LOG", "1") == "0":
+    """The ear's SpeakerLog, or None when it's turned off or can't load. It is off unless the
+    gate is on (mode other than "off", see gate_mode) or LARMOR_SPEAKER_LOG=1 forces it on;
+    LARMOR_SPEAKER_LOG=0 forces it off. The mode is read once, at ear start, so switching the
+    gate back on needs a voice restart (the model isn't loaded and turns aren't embedded until then)."""
+    forced = os.getenv("LARMOR_SPEAKER_LOG")
+    if forced == "0":
+        return None
+    if forced != "1" and gate_mode(base) == "off":
         return None
     if not MODEL.exists():
         log(f"speaker log off: no model at {MODEL}")

@@ -23,8 +23,11 @@ Mac-mic turn, back to the Mac. Away mode (~/.larmor/away) sends all of them to t
 and releases the Mac audio the way pause does, without pausing. Each message's 24 kHz
 audio is cached in ~/.larmor/spoken/ and its status appended to spoken.jsonl. See Router.
 
-Speaker log (speaker_log.py): each Mac-mic turn is also embedded in the background and
-logged to ~/.larmor/speaker.jsonl, for building a voiceprint later. Log only unless the gate is on: no turn is
+Speaker log (speaker_log.py): it starts only when the gate mode is on or away (LARMOR_SPEAKER_GATE
+or ~/.larmor/speaker-gate.json) or LARMOR_SPEAKER_LOG=1 forces it; otherwise no model is loaded and
+nothing is embedded. Turning the gate on from off needs a voice restart. When it runs, each Mac-mic
+turn is embedded in the background and logged to ~/.larmor/speaker.jsonl, for building a voiceprint
+later; with the gate off (forced by LARMOR_SPEAKER_LOG=1) that is log only: no turn is
 dropped or delayed. LARMOR_SPEAKER_LOG=0 turns it off. LARMOR_SPEAKER_GATE=on|away (or
 ~/.larmor/speaker-gate.json) makes the speaker gate drop Mac-mic turns that aren't the user's voice,
 and makes barge-in check the voice against the voiceprint before pausing a reply (see Barge).

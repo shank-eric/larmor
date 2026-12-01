@@ -128,12 +128,43 @@ class SpeakerLogTests(unittest.TestCase):
         self.assertTrue(any("model blew up" in message for message in self.messages))
         self.assertEqual([line["wall_clock"] for line in self.lines()], [2.0])
 
+    def start_with(self, gate=None, env=None):
+        """speaker_log.start in self.base with the model load stubbed (no 26 MB load)."""
+        names = ("LARMOR_SPEAKER_LOG", "LARMOR_SPEAKER_GATE")
+        saved, saved_embedder = {name: os.environ.pop(name, None) for name in names}, speaker_log.Embedder
+        if gate is not None:
+            (self.base / speaker_log.GATE_FILE).write_text(json.dumps(gate))
+        os.environ.update(env or {})
+        speaker_log.Embedder = lambda *args, **kwargs: object()
+        try:
+            return speaker_log.start(self.base, log=self.log)
+        finally:
+            speaker_log.Embedder = saved_embedder
+            for name in names:
+                os.environ.pop(name, None)
+                if saved[name] is not None:
+                    os.environ[name] = saved[name]
+
+    def test_start_is_off_with_no_gate_file_and_no_env(self):
+        self.assertIsNone(self.start_with())
+
+    def test_start_is_off_with_the_gate_mode_off(self):
+        self.assertIsNone(self.start_with({"mode": "off"}))
+
+    def test_start_is_on_with_the_gate_on(self):
+        for mode in ("on", "away"):
+            self.assertIsNotNone(self.start_with({"mode": mode}), mode)
+
+    def test_env_forces_the_log_on_with_the_gate_off(self):
+        self.assertIsNotNone(self.start_with({"mode": "off"}, {"LARMOR_SPEAKER_LOG": "1"}))
+        self.assertIsNone(self.start_with({"mode": "on"}, {"LARMOR_SPEAKER_LOG": "0"}))
+
     def test_start_is_off_by_env_or_without_the_model(self):
         saved_env, saved_model = os.environ.get("LARMOR_SPEAKER_LOG"), speaker_log.MODEL
         try:
             os.environ["LARMOR_SPEAKER_LOG"] = "0"
             self.assertIsNone(speaker_log.start(self.base, log=self.log))
-            os.environ.pop("LARMOR_SPEAKER_LOG")
+            os.environ["LARMOR_SPEAKER_LOG"] = "1"
             speaker_log.MODEL = self.base / "missing.onnx"
             self.assertIsNone(speaker_log.start(self.base, log=self.log))
             self.assertTrue(any("no model" in message for message in self.messages))

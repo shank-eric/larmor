@@ -9,6 +9,7 @@ Larmor's Python 3.12.
 """
 import ast
 import json
+import os
 import symtable
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -243,6 +245,9 @@ class MainRunTests(unittest.TestCase):
         return pc.read_jsonl(ear.OUT)
 
     def test_main_hears_a_turn_and_exits_when_the_mic_ends(self):
+        patcher = mock.patch.dict(os.environ, {"LARMOR_SPEAKER_LOG": "1"})    # the log is off with the gate off
+        patcher.start()
+        self.addCleanup(patcher.stop)
         thread, errors = self.start_main()
         self.finish(thread, errors)
         turns = self.turns()
@@ -321,7 +326,17 @@ class MainRunTests(unittest.TestCase):
         self.assertEqual([(line["gate"], line["gate_mode"], line["text"]) for line in lines],
                          [("drop", "on", TRANSCRIPT)])
 
+    def test_gate_off_without_the_env_writes_no_speaker_log(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LARMOR_SPEAKER_LOG", None)
+            turns, lines = self.gate_run("off", 2.0)
+        self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
+        self.assertEqual(lines, [])
+
     def test_gate_off_and_away_mode_while_not_away_only_log(self):
+        patcher = mock.patch.dict(os.environ, {"LARMOR_SPEAKER_LOG": "1"})    # the log is off with the gate off
+        patcher.start()
+        self.addCleanup(patcher.stop)
         for mode in ("off", "away"):
             with self.subTest(mode=mode):
                 (self.base / "turns.jsonl").unlink(missing_ok=True)

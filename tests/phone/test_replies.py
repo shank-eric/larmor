@@ -68,15 +68,17 @@ class RepliesBase(AioHTTPTestCase):
     async def show(self, ws, on=True):
         """The page says it is visible (or hidden). Showing answers with a snapshot."""
         await ws.send_str(pc.encode_msg(pc.C_VISIBLE, on=on))
-        return await self.expect(ws, pc.S_SNAPSHOT if on else pc.S_FLUSH,
-                                 skip=(pc.S_STATE, pc.S_MESSAGE))
+        return await self.expect(ws, pc.S_SNAPSHOT if on else pc.S_FLUSH)
 
     async def sink(self):
         """The ear's side of /sink. Returns (ws, first phone-connected message)."""
         ws = await self.session.ws_connect("http://127.0.0.1:%d%s" % (self.sink_srv.port, pc.SINK_PATH))
         return ws, json.loads((await ws.receive(timeout=5)).data)
 
-    async def expect(self, ws, type_, skip=(pc.S_STATE,)):
+    async def expect(self, ws, type_, skip=(pc.S_STATE, pc.S_MESSAGE)):
+        """The next push of `type_`. Pushes of a type in `skip` are passed over; any other type
+        fails. The spoken.jsonl follower broadcasts every record a test writes after app start
+        as a `message`, at a time that varies, so waiting for another type must pass it over."""
         while True:
             m = await ws.receive(timeout=5)
             if m.type == aiohttp.WSMsgType.BINARY:
@@ -88,7 +90,7 @@ class RepliesBase(AioHTTPTestCase):
 
     async def audio(self, ws):
         """audio_start, the frames, audio_end. Returns (start, pcm)."""
-        start = await self.expect(ws, pc.S_AUDIO_START, skip=(pc.S_STATE, pc.S_MESSAGE))
+        start = await self.expect(ws, pc.S_AUDIO_START)
         pcm = b""
         while True:
             m = await ws.receive(timeout=5)

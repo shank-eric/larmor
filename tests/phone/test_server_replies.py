@@ -10,7 +10,6 @@ import os
 import shutil
 import socket
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -22,27 +21,21 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 sys.path.insert(0, str(HERE))
 
-_HOME_DIR = tempfile.mkdtemp(prefix="larmor-server-test-")
-_saved_home = os.environ.get("HOME")
-os.environ["HOME"] = _HOME_DIR              # larmor_server reads ~/.larmor at import
+from server_home import HOME_DIR as _HOME_DIR, temp_home  # noqa: E402
+
 try:
-    import larmor_ear as ear
-    import larmor_server as srv
+    with temp_home():                       # larmor_server reads ~/.larmor at import
+        import larmor_ear as ear
+        import larmor_server as srv
 except Exception as exc:  # noqa: BLE001
     srv = ear = None
     SKIP = "needs Larmor's Python 3.12 with mcp: %s" % exc
 else:
     SKIP = ""
-finally:
-    os.environ["HOME"] = _saved_home or ""
 
 import phone_contracts as pc  # noqa: E402
 from fake_engine import FakeEngine, ThreadedEngine  # noqa: E402
 from test_ear_replies import FakeAudio, FakePhone, FakeSink  # noqa: E402
-
-
-def tearDownModule():
-    shutil.rmtree(_HOME_DIR, ignore_errors=True)
 
 
 class FakeProc:

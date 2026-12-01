@@ -56,18 +56,23 @@ REVIEW_SHOWN = 10                 # gated turns below the threshold listed for a
 
 
 def load_turns(home: Path, since: float):
-    """Speaker lines since `since`, each with its transcript from turns.jsonl when it matches."""
+    """Speaker lines since `since`, each with its transcript from turns.jsonl when it matches.
+    Both generations of each log (a rotated .1 and the live file), streamed line by line;
+    only the kept turns stay in memory."""
     texts = {}
-    for record in phone_contracts.read_jsonl(home / "turns.jsonl"):
-        if record.get("type") == "turn" and record.get("channel") == "mic":
-            texts[round(record.get("wall_clock", 0), 3)] = record.get("text", "")
+    for path in phone_contracts.jsonl_generations(home / "turns.jsonl"):
+        for record in phone_contracts.iter_jsonl(path):
+            if (record.get("type") == "turn" and record.get("channel") == "mic"
+                    and record.get("wall_clock", 0) >= since):
+                texts[round(record.get("wall_clock", 0), 3)] = record.get("text", "")
     turns = []
-    for record in phone_contracts.read_jsonl(home / speaker_log.LOG_NAME):
-        if (record.get("model") != speaker_log.MODEL_NAME or record.get("kind", "turn") != "turn"
-                or record.get("wall_clock", 0) < since):
-            continue                    # another model, a barge-in check, or too old
-        record["text"] = texts.get(round(record["wall_clock"], 3)) or record.get("text")
-        turns.append(record)
+    for path in phone_contracts.jsonl_generations(home / speaker_log.LOG_NAME):
+        for record in phone_contracts.iter_jsonl(path):
+            if (record.get("model") != speaker_log.MODEL_NAME or record.get("kind", "turn") != "turn"
+                    or record.get("wall_clock", 0) < since):
+                continue                # another model, a barge-in check, or too old
+            record["text"] = texts.get(round(record["wall_clock"], 3)) or record.get("text")
+            turns.append(record)
     return turns
 
 

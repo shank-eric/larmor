@@ -222,29 +222,9 @@ def _last_voice(base):
 
 
 def _tail_records(path):
-    """The JSON objects in the last LOG_TAIL_BYTES of a jsonl file, oldest first. The first line of a
-    read that started mid-line is cut, so it is dropped (not when the read started at a line start);
-    a line that doesn't parse is skipped."""
-    try:
-        with open(str(path), "rb") as f:
-            f.seek(0, 2)
-            start = max(0, f.tell() - LOG_TAIL_BYTES)
-            f.seek(max(0, start - 1))
-            data = f.read()
-    except OSError:
-        return []
-    if start > 0:                               # one byte before the window: a newline there means no cut line
-        data = data[1:] if data[:1] == b"\n" else data[1:].partition(b"\n")[2]
-    lines = data.split(b"\n")
-    out = []
-    for raw in lines:
-        try:
-            rec = json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
-    return out
+    """The JSON objects in the last LOG_TAIL_BYTES of a jsonl file (topped up from its .1 right
+    after a rotation), oldest first; a cut first line and lines that don't parse are skipped."""
+    return phone_contracts.read_jsonl_tail(path, LOG_TAIL_BYTES)
 
 
 def _text(value):

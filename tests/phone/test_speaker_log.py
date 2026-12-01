@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -173,6 +174,39 @@ class SpeakerLogTests(unittest.TestCase):
             if saved_env is not None:
                 os.environ["LARMOR_SPEAKER_LOG"] = saved_env
 
+
+
+@unittest.skipIf(speaker_log is None, SKIP)
+class LoadTurnsRotationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def write(self, name, records):
+        with open(str(self.base / name), "w") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+
+    def test_load_turns_reads_both_generations_in_order_and_never_reads_whole(self):
+        import phone_contracts
+        import speaker_report
+
+        def line(t, **extra):
+            return dict({"kind": "turn", "model": speaker_log.MODEL_NAME, "wall_clock": t,
+                         "embedding": [0.0]}, **extra)
+
+        self.write("speaker.jsonl.1", [line(1.0), line(2.0), line(3.0), {"kind": "barge_in", "wall_clock": 3.5}])
+        self.write("speaker.jsonl", [line(4.0), line(5.0, model="other"), line(6.0)])
+        self.write("turns.jsonl.1", [{"type": "turn", "channel": "mic", "wall_clock": 3.0, "text": "old words"}])
+        self.write("turns.jsonl", [{"type": "turn", "channel": "mic", "wall_clock": 6.0, "text": "new words"}])
+        with mock.patch.object(phone_contracts, "read_jsonl", side_effect=AssertionError("whole read")):
+            turns = speaker_report.load_turns(self.base, 0.0)
+            recent = speaker_report.load_turns(self.base, 2.5)
+        self.assertEqual([t["wall_clock"] for t in turns], [1.0, 2.0, 3.0, 4.0, 6.0])
+        self.assertEqual([t["wall_clock"] for t in recent], [3.0, 4.0, 6.0])
+        self.assertEqual(recent[0]["text"], "old words")
+        self.assertEqual(recent[-1]["text"], "new words")
 
 
 @unittest.skipIf(speaker_log is None, SKIP)

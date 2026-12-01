@@ -33,6 +33,7 @@ import bridge_auto  # noqa: E402  (Away mode starts the phone bridge; see app/br
 HOME = Path(os.path.expanduser("~/.larmor"))
 HOME.mkdir(exist_ok=True)
 TURNS = HOME / "turns.jsonl"
+pc.rotate_logs(HOME)                # per-write logs over their cap; the ear is never holding these open
 TURNS.touch()
 SESSION = HOME / "session"          # voice mode on/off + who owns the mic; read by the hooks
 METRICS = HOME / "metrics.jsonl"
@@ -212,11 +213,43 @@ def _mark_delivered(t: float) -> None:
         tmp.replace(DELIVERED)
 
 
+def _turns_rotated() -> bool:
+    """True when turns.jsonl is no longer the file the cursor holds (it was rotated to .1).
+    A path that is briefly missing between the rename and the recreate is not a rotation yet."""
+    try:
+        return os.fstat(_state["cursor"].fileno()).st_ino != os.stat(TURNS).st_ino
+    except OSError:
+        return False
+
+
 def _skip_turns() -> None:
     """Fast-forward past anything unread: those words were said to another agent."""
+    if _state["cursor"] is not None and _turns_rotated():
+        _state["cursor"].close()                 # it holds the .1: the new file is all newer
+        _state["cursor"] = None
     if _state["cursor"] is None:
         _state["cursor"] = open(TURNS)
     _state["cursor"].seek(0, os.SEEK_END)
+
+
+def _read_lines(f) -> list[str]:
+    out = []
+    while line := f.readline():
+        out.append(line)
+    return out
+
+
+def _new_turn_lines() -> list[str]:
+    """Lines written since the last call. After a rotation the old handle is drained twice (a
+    writer that opened the old file just before the rename may append after the first pass),
+    then the new file is read from its start; _delivered() filters anything seen before."""
+    lines = _read_lines(_state["cursor"])
+    if _turns_rotated():
+        lines += _read_lines(_state["cursor"])
+        _state["cursor"].close()
+        _state["cursor"] = open(TURNS)
+        lines += _read_lines(_state["cursor"])
+    return lines
 
 
 def _drain() -> list[dict]:
@@ -224,7 +257,7 @@ def _drain() -> list[dict]:
         _skip_turns()
     out = []
     done = _delivered()
-    while line := _state["cursor"].readline():
+    for line in _new_turn_lines():
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
@@ -342,6 +375,9 @@ def _ear_audio_up(max_s: float) -> bool:
 def _start_ear() -> None:
     if _ear_alive():
         return
+    if not pc.ear_alive(HOME):          # another server's ear may still hold ear.log open
+        pc.rotate_log(EAR_LOG, pc.EAR_LOG_CAP)
+    pc.rotate_logs(HOME)
     env = dict(os.environ, LARMOR_PARENT_PID=str(OWNER), LARMOR_ENGINE_URL=ENGINE)
     _ear["proc"] = subprocess.Popen([sys.executable, EAR_SCRIPT], env=env,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -725,8 +761,8 @@ def voice_status() -> str:
     except Exception as e:  # noqa: BLE001
         out["engine"] = f"DOWN: {e}"
     try:
-        lines = METRICS.read_text().strip().splitlines()
-        tot = [json.loads(l)["total_ms"] for l in lines if '"listen_turn"' in l][-20:]
+        tot = [r["total_ms"] for r in pc.read_jsonl_tail(METRICS, 64 * 1024)
+               if r.get("kind") == "listen_turn"][-20:]
         if tot:
             out["listen_latency_ms"] = {"n": len(tot), "p50": sorted(tot)[len(tot) // 2]}
     except (OSError, ValueError, KeyError):

@@ -12,6 +12,7 @@ a temp dir.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -465,6 +466,92 @@ def append_jsonl(path: Any, obj: Dict[str, Any]) -> None:
         f.write(line)
 
 
+# Size caps for the logs under ~/.larmor (bytes). Past its cap a file is renamed to <name>.1
+# (one older generation, the previous .1 is overwritten) and recreated empty.
+# speaker.jsonl is capped well above the others: its turn lines carry 256-d embeddings, and
+# readiness and the voiceprint fit read both generations (at most twice the cap in memory).
+LOG_CAPS: Dict[str, int] = {
+    "turns.jsonl": 4 * 1024 * 1024,
+    "spoken.jsonl": 4 * 1024 * 1024,
+    "notify.jsonl": 2 * 1024 * 1024,
+    "metrics.jsonl": 1 * 1024 * 1024,
+    "speaker.jsonl": 12 * 1024 * 1024,
+}
+EAR_LOG_CAP = 5 * 1024 * 1024
+ENGINE_LOG_CAP = 5 * 1024 * 1024
+
+
+def rotate_log(path: Any, cap: int) -> bool:
+    """Rename `path` to `path`.1 when it is over `cap` bytes and recreate it empty (same mode,
+    never truncated: a writer that creates it in between is simply followed). Only for files
+    that are opened per write, or whose owner is not running: a process holding the file open
+    would go on appending to the .1. Serialised across processes by <dir>/.rotate.lock.
+    True when it rotated; never raises."""
+    p = Path(path)
+    try:
+        if p.stat().st_size <= cap:
+            return False
+        fd = os.open(str(p.parent / ".rotate.lock"), os.O_CREAT | os.O_WRONLY, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        st = p.stat()                               # re-check: another rotator may have won
+        if st.st_size <= cap:
+            return False
+        os.replace(str(p), str(p) + ".1")
+        os.close(os.open(str(p), os.O_CREAT | os.O_WRONLY, st.st_mode & 0o777))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)                                # also drops the lock
+
+
+def rotate_logs(base: Optional[Any] = None, caps: Optional[Dict[str, int]] = None) -> List[str]:
+    """Rotate each capped per-write jsonl log under `base`; the names that rotated."""
+    return [name for name, cap in (LOG_CAPS if caps is None else caps).items()
+            if rotate_log(home(base) / name, cap)]
+
+
+def ear_alive(base: Optional[Any] = None) -> bool:
+    """True when the pid in ear.json is a live process (any server's ear, not only our child).
+    A stale file from a crashed ear reads as alive: the safe direction for callers that skip."""
+    data = read_json(ear_info_path(base))
+    pid = data.get("pid") if isinstance(data, dict) else None
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:                                 # EPERM: it exists
+        return True
+    return True
+
+
+def jsonl_generations(path: Any) -> List[Path]:
+    """The existing files of a rotated log, oldest first: [path.1, path]."""
+    p = Path(path)
+    return [q for q in (p.with_name(p.name + ".1"), p) if q.exists()]
+
+
+def iter_jsonl(path: Any) -> Iterable[Dict[str, Any]]:
+    """Parseable lines one at a time (never the whole file in memory); broken lines are skipped."""
+    try:
+        f = open(str(path), "rb")
+    except OSError:
+        return
+    with f:
+        for line in f:
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                yield rec
+
+
 def read_jsonl(path: Any) -> List[Dict[str, Any]]:
     """All parseable lines; broken lines are skipped."""
     out: List[Dict[str, Any]] = []
@@ -485,9 +572,7 @@ def read_jsonl(path: Any) -> List[Dict[str, Any]]:
 SPOKEN_TAIL_BYTES = 256 * 1024   # spoken.jsonl only grows; the page and Play need its recent end
 
 
-def read_jsonl_tail(path: Any, max_bytes: int = SPOKEN_TAIL_BYTES) -> List[Dict[str, Any]]:
-    """Parseable lines from the last `max_bytes` of the file (a cut first line is dropped);
-    broken lines are skipped. Reads the whole file only when it is no longer than that."""
+def _tail_lines(path: Any, max_bytes: int) -> List[Dict[str, Any]]:
     try:
         with open(str(path), "rb") as f:
             size = f.seek(0, os.SEEK_END)
@@ -500,9 +585,8 @@ def read_jsonl_tail(path: Any, max_bytes: int = SPOKEN_TAIL_BYTES) -> List[Dict[
         # data begins with the byte before `start`: if that is a newline the first line is
         # whole; otherwise it is cut, so drop it.
         data = data[1:] if data[:1] == b"\n" else data.partition(b"\n")[2]
-    lines = data.splitlines()
     out: List[Dict[str, Any]] = []
-    for line in lines:
+    for line in data.splitlines():
         try:
             rec = json.loads(line.decode("utf-8"))
         except ValueError:
@@ -512,14 +596,34 @@ def read_jsonl_tail(path: Any, max_bytes: int = SPOKEN_TAIL_BYTES) -> List[Dict[
     return out
 
 
+def read_jsonl_tail(path: Any, max_bytes: int = SPOKEN_TAIL_BYTES) -> List[Dict[str, Any]]:
+    """Parseable lines from the last `max_bytes` of the file (a cut first line is dropped);
+    broken lines are skipped. Reads the whole file only when it is no longer than that.
+    When the file is shorter than `max_bytes` (a log just rotated) the tail of `path`.1 fills
+    the rest, so a rotation is invisible here. The .1 is read first: a rotation between the two
+    reads can then only miss lines, never repeat them (a repeat would skew voice_status's p50)."""
+    try:
+        size = os.path.getsize(str(path))
+    except OSError:
+        size = 0
+    prev: List[Dict[str, Any]] = []
+    if size < max_bytes:
+        prev = _tail_lines(str(path) + ".1", max_bytes - size)
+    return prev + _tail_lines(path, max_bytes)
+
+
 def find_spoken(path: Any, msg_id: str) -> Optional[Dict[str, Any]]:
     """The last spoken.jsonl record for msg_id: searches the tail, doubling it until the id is
-    found or the whole file has been read."""
-    size, window = 0, SPOKEN_TAIL_BYTES
+    found or the whole file (and its .1) has been read."""
+    window = SPOKEN_TAIL_BYTES
     try:
         size = os.path.getsize(str(path))
     except OSError:
         return None
+    try:
+        size += os.path.getsize(str(path) + ".1")     # read_jsonl_tail tops up from the .1
+    except OSError:
+        pass
     while True:
         last = window >= size
         # the last pass reads from offset 0, so a file that grew since getsize is still covered
@@ -539,22 +643,24 @@ def is_user_turn(rec: Any) -> bool:
 
 
 def last_turn_wall(base: Optional[Any] = None) -> Optional[float]:
-    """Wall time of the user's last turn in turns.jsonl, or None. Reads only its tail."""
+    """Wall time of the user's last turn in turns.jsonl, or None. Reads only its tail (and the
+    tail of turns.jsonl.1 when the live file, just rotated, holds no user turn yet)."""
     path = turns_log_path(base)
-    try:
-        with open(str(path), "rb") as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - TURN_TAIL_BYTES))
-            data = f.read()
-    except OSError:
-        return None
-    for line in reversed(data.splitlines()):
+    for p in (str(path), str(path) + ".1"):
         try:
-            rec = json.loads(line.decode("utf-8"))
-        except ValueError:
+            with open(p, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - TURN_TAIL_BYTES))
+                data = f.read()
+        except OSError:
             continue
-        if is_user_turn(rec):
-            return float(rec["wall_clock"])
+        for line in reversed(data.splitlines()):
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if is_user_turn(rec):
+                return float(rec["wall_clock"])
     return None
 
 

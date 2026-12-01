@@ -93,6 +93,7 @@ class Engine:
         if self.running or fetch_health() is not None:
             return
         HOME.mkdir(exist_ok=True)
+        phone_contracts.rotate_log(ENGINE_LOG, phone_contracts.ENGINE_LOG_CAP)   # no engine is running
         log = open(ENGINE_LOG, "ab")
         self.proc = subprocess.Popen(
             [sys.executable, str(HERE / "engine" / "larmor_engine.py")],

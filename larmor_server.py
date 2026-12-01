@@ -356,12 +356,24 @@ def _clear_pause(by: str) -> None:
         _metric("pause_cleared", by=by)
 
 
+def _clear_away(by: str) -> None:
+    """Turn Away off because the voice session ended (set_away(False) minus the wait for
+    the ear, which is stopping anyway), so the next session starts on the Mac."""
+    if _away_on():
+        pc.away_path(HOME).unlink(missing_ok=True)
+        _metric("away", on=False, by=by)
+
+
 def _auto_off(why: str, pause_by: str = "auto_off") -> None:
     """end_voice() on the agent's behalf; only flips the session if it's still ours."""
-    if _read_session().get("owner") == OWNER:
+    ours = _read_session().get("owner") == OWNER
+    if ours:
         SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
         _clear_pause(pause_by)                   # a pause belongs to the voice that ended
     _stop_ear()
+    if ours:
+        _clear_away(pause_by)                    # so does Away, but only once the ear is down:
+                                                 # clearing it first lets the ear reopen the Mac mic
     _calls["off_why"] = why
     _metric("voice_auto_off", why=why)
 
@@ -609,6 +621,7 @@ def end_voice() -> str:
     SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
     _clear_pause("end_voice")                    # so the menu doesn't keep saying "paused"
     _stop_ear()
+    _clear_away("end_voice")                     # after the ear is down, so it can't reopen the Mac mic
     _calls["off_why"] = None
     _metric("voice_end")
     return "voice mode OFF"
@@ -624,9 +637,11 @@ def set_away(on: bool) -> str:
     is refused, with the reason, when no phone is paired or the phone couldn't reach the Mac
     (a firewall block, or the Mac isn't on the phone's home network).
 
-    Nothing else ends Away: speech at the Mac may be the TV or someone else. Call
-    set_away(False) when the user says they're back ("I'm back", "back at my desk"), then
-    speak your welcome-back line, which plays on the Mac.
+    Only two things end Away: the user saying they're back, and ending voice (end_voice or
+    the auto-off), so the next session starts on the Mac. Speech at the Mac may be the TV or
+    someone else, so it never ends Away. Call set_away(False) when the user says they're
+    back ("I'm back", "back at my desk"), then speak your welcome-back line, which plays on
+    the Mac.
     """
     with _call():
         if not on:

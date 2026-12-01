@@ -172,9 +172,10 @@ walking-away phrase counts, even "I'm walking away, I'll be right back." From th
 `speak()` line goes to the phone. If the phone page isn't open, `speak()` says so: the line is
 saved and he gets a notification, so carry on.
 
-**Only the user saying they're back ends away mode** ("I'm back", "back at my desk", "I'm home"):
-call `set_away(false)`, then speak a short welcome back, which plays on the Mac. Don't end it just
-because a turn arrived. The Mac's mic still hears the room (the TV, other people). If a turn while
+**Only the user saying they're back ends away mode while voice runs** ("I'm back", "back at my desk",
+"I'm home"): call `set_away(false)`, then speak a short welcome back, which plays on the Mac. Don't
+end it just because a turn arrived. Ending voice (`end_voice` or the auto-off) also ends it, so the
+next session starts on the Mac. The Mac's mic still hears the room (the TV, other people). If a turn while
 away doesn't fit the conversation, treat it as the room: don't answer, just `listen()` again.
 The phone has its own "I'm back" button. If he uses it nothing tells you, and your next lines
 simply play on the Mac.

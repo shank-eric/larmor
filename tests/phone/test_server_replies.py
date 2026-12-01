@@ -5,6 +5,7 @@ speak() runs for real against the real ear Control and Mouth, with fake sinks fo
 Mac and the phone and a fake engine, so the whole status sequence is the real one. The
 server module is imported with HOME pointed at a temp dir, so ~/.larmor is never touched.
 """
+import json
 import os
 import shutil
 import socket
@@ -279,6 +280,44 @@ class SpeakTests(unittest.TestCase):
     def test_set_away_says_when_the_phone_page_is_closed(self):
         pc.save_secrets(dict(pc.default_secrets(), token_hash="x"), self.home)
         self.assertIn("isn't connected", srv.set_away(True))
+
+    # ---- ending voice turns Away off ----
+    def test_end_voice_turns_away_off(self):
+        srv._ear["proc"] = None                   # nothing for _stop_ear to terminate
+        self.away()
+        self.assertIn("voice mode OFF", srv.end_voice())
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_auto_off_turns_away_off(self):
+        srv._ear["proc"] = None
+        self.away()
+        srv.SESSION.write_text(json.dumps({"on": True, "owner": srv.OWNER}))
+        srv._auto_off("test")
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_end_voice_clears_away_after_the_ear_stops(self):
+        seen = []
+        self.away()
+        with mock.patch.object(srv, "_stop_ear", lambda: seen.append(pc.away_path(self.home).exists())):
+            srv.end_voice()
+        self.assertEqual(seen, [True])            # still set while the ear stops
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_auto_off_clears_away_after_the_ear_stops(self):
+        seen = []
+        self.away()
+        srv.SESSION.write_text(json.dumps({"on": True, "owner": srv.OWNER}))
+        with mock.patch.object(srv, "_stop_ear", lambda: seen.append(pc.away_path(self.home).exists())):
+            srv._auto_off("test")
+        self.assertEqual(seen, [True])
+        self.assertFalse(pc.away_path(self.home).exists())
+
+    def test_auto_off_leaves_away_to_the_session_that_took_over(self):
+        srv._ear["proc"] = None
+        self.away()
+        srv.SESSION.write_text(json.dumps({"on": True, "owner": srv.OWNER + 1}))
+        srv._auto_off("test")
+        self.assertTrue(pc.away_path(self.home).exists())
 
     # ---- notify.jsonl (stage C): the server only appends, the bridge decides ----
     def notify_lines(self):

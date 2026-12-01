@@ -942,10 +942,16 @@ def main():
                 return
     finally:
         audio.close()
-        try:
+        remove_info_if_ours()
+
+
+def remove_info_if_ours():
+    """Unlink ear.json only when it names this process (a stale second ear must not delete the live one's)."""
+    try:
+        if json.loads(INFO.read_text()).get("pid") == os.getpid():
             INFO.unlink()
-        except OSError:
-            pass
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@
     ST_NOT_SPOKEN_PAUSED: "not_spoken_paused",
     ST_NOT_SPOKEN_LOADING: "not_spoken_loading",
     ST_NOT_SPOKEN_AWAY: "not_spoken_away",
+    ST_NOT_SPOKEN_FAILED: "not_spoken_failed",
 
     ROUTE_PHONE: "phone",
     ROUTE_MAC: "mac",

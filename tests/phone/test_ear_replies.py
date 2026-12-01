@@ -173,6 +173,17 @@ class MouthTests(Base):
         self.assertEqual((rec["wall"], rec["session_id"], rec["project"]), (100.0, "s1", "p"))
         self.assertEqual((rec["audio"], rec["complete"], rec["rate"]), ("m1.pcm", True, 24000))
 
+    def test_engine_failure_is_not_recorded_as_spoken(self):
+        self.engine.fail = True
+        sink = FakeSink()
+        m = self.mouth(sink)
+        m.say("One here. Two here.", msg_id="mf", meta={"wall": 100.0})
+        self.done(m, "mf")
+        rec = self.status("mf")
+        self.assertEqual(rec["status"], pc.ST_NOT_SPOKEN_FAILED)
+        self.assertEqual((rec["audio"], rec["complete"]), (None, False))
+        self.assertEqual(sink.samples(), 0)
+
     def test_cache_part_renamed_to_pcm_when_complete(self):
         m = self.mouth(FakeSink())
         m.say("Alpha. Beta. Gamma.", msg_id="m2")

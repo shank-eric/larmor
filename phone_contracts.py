@@ -209,10 +209,12 @@ ST_CUT_OFF = "cut_off"
 ST_NOT_SPOKEN_PAUSED = "not_spoken_paused"
 ST_NOT_SPOKEN_LOADING = "not_spoken_loading"
 ST_NOT_SPOKEN_AWAY = "not_spoken_away"
+ST_NOT_SPOKEN_FAILED = "not_spoken_failed"        # the engine rendered none of its sentences
 SPOKEN_STATUSES = (ST_QUEUED, ST_SPOKEN, ST_CUT_OFF, ST_NOT_SPOKEN_PAUSED,
-                   ST_NOT_SPOKEN_LOADING, ST_NOT_SPOKEN_AWAY)
+                   ST_NOT_SPOKEN_LOADING, ST_NOT_SPOKEN_AWAY, ST_NOT_SPOKEN_FAILED)
 # Statuses with no cached audio: the Play button re-synthesizes through /speak_stream.
-NO_AUDIO_STATUSES = (ST_NOT_SPOKEN_PAUSED, ST_NOT_SPOKEN_LOADING, ST_NOT_SPOKEN_AWAY)
+NO_AUDIO_STATUSES = (ST_NOT_SPOKEN_PAUSED, ST_NOT_SPOKEN_LOADING, ST_NOT_SPOKEN_AWAY,
+                     ST_NOT_SPOKEN_FAILED)
 
 SPOKEN_KEYS = ("id", "wall", "text", "session_id", "project", "status",
                "audio", "rate", "complete")

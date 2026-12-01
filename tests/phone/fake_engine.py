@@ -25,11 +25,12 @@ def sine(seconds, freq=440.0, amp=0.3):
 
 
 class FakeEngine:
-    def __init__(self, seconds=0.3, chunk_s=0.05, pace_s=0.0, state="ready"):
+    def __init__(self, seconds=0.3, chunk_s=0.05, pace_s=0.0, state="ready", fail=False):
         self.seconds = seconds          # audio per sentence
         self.chunk_s = chunk_s
         self.pace_s = pace_s            # sleep between chunks (0: as fast as possible)
         self.state = state
+        self.fail = fail                # /speak_stream and /speak answer 500
         self.texts = []
 
     async def health(self, request):
@@ -38,6 +39,8 @@ class FakeEngine:
     async def speak_stream(self, request):
         body = await request.json()
         self.texts.append(body.get("text"))
+        if self.fail:
+            return web.Response(status=500, text="engine failed")
         pcm = sine(self.seconds)
         resp = web.StreamResponse(headers={"X-Sample-Rate": str(RATE),
                                            "Content-Type": "application/octet-stream"})
@@ -53,10 +56,15 @@ class FakeEngine:
             pass                        # the caller hung up (a stop), as the real engine allows
         return resp
 
+    async def speak(self, request):
+        self.texts.append((await request.json()).get("text"))
+        return web.Response(status=500, text="engine failed")
+
     def app(self):
         app = web.Application()
         app.router.add_get("/health", self.health)
         app.router.add_post("/speak_stream", self.speak_stream)
+        app.router.add_post("/speak", self.speak)
         return app
 
 

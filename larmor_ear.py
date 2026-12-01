@@ -611,6 +611,7 @@ class Msg:
         self.meta = meta if isinstance(meta, dict) else {}
         self.record = record
         self.rendered = self.played = 0
+        self.failed = 0                 # sentences the engine failed to render
         self.part = None                # the open <id>.pcm.part while rendering
         self.whole = True               # every sentence so far rendered whole
         self.cached = False             # <id>.pcm is complete
@@ -766,7 +767,7 @@ class Mouth:
     # ── messages: status and audio cache ─────────────────────────────────────
 
     def _close(self, msg: Msg, status: str):
-        """Write a message's final status once: spoken, or cut_off by a stop."""
+        """Write a message's final status once: spoken, cut_off by a stop, or not_spoken_failed."""
         with self.msg_lock:
             if msg.closed:
                 return
@@ -829,13 +830,14 @@ class Mouth:
         with self.msg_lock:
             msg.played += 1
             last = msg.played >= msg.n
+            status = pc.ST_NOT_SPOKEN_FAILED if msg.failed >= msg.n else pc.ST_SPOKEN
         if last:
             end = getattr(line.sink, "end", None)
             if end is not None:
                 end(msg.id)
             if self.stream_msg is msg:
                 self.stream_msg = None
-            self._close(msg, pc.ST_SPOKEN)
+            self._close(msg, status)
 
     # ── rendering ────────────────────────────────────────────────────────────
 
@@ -922,6 +924,9 @@ class Mouth:
                 line.pcm, line.done = pcm, True
                 self.rendered.put(line)
             else:
+                if msg is not None:
+                    with self.msg_lock:
+                        msg.failed += 1
                 self._line_done(line)         # the engine failed this sentence: skip it
 
     def _take_rewind(self, rate: int) -> np.ndarray:

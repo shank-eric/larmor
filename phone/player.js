@@ -18,7 +18,8 @@
     cut_off: "Cut off",
     not_spoken_paused: "Not spoken: voice was paused",
     not_spoken_loading: "Not spoken: voice was loading",
-    not_spoken_away: "Not spoken: this phone wasn't connected"
+    not_spoken_away: "Not spoken: this phone wasn't connected",
+    not_spoken_failed: "Not spoken: the voice engine failed"
   };
 
   // Decides what to do with each frame. A suspended context (Chrome does this, e.g. while the

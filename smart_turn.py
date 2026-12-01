@@ -4,9 +4,12 @@ Takes the last 8 s of a 16 kHz utterance, returns P(turn complete) in [0, 1].
 The Whisper log-mel front end is reimplemented in numpy so the product doesn't
 need transformers/torch (checked against WhisperFeatureExtractor to ~1e-5).
 """
+import os
 from pathlib import Path
 
 import numpy as np
+# ORT's telemetry flush at exit aborts (libc++ mutex lock failed); the env var must be set before the first import.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 import onnxruntime as ort
 
 SR, N_FFT, HOP, N_MELS, SECONDS = 16000, 400, 160, 80, 8

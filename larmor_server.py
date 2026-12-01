@@ -281,7 +281,9 @@ def _listen(timeout_s: float) -> str:
         time.sleep(POLL_S)
     if not turns:
         # the heard hook delivers mid-work speech too; delivered_until covers both paths
-        if _ear_alive() and time.time() - max(_calls["heard"], _delivered()) > SILENCE_OFF_S:
+        if _away_on():                           # like a pause: the user is out on their phone, not gone quiet
+            _calls["heard"] = time.time()
+        elif _ear_alive() and time.time() - max(_calls["heard"], _delivered()) > SILENCE_OFF_S:
             _auto_off(f"nobody has spoken for {int(SILENCE_OFF_S // 60)} minutes")
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         return "(silence)"
@@ -396,10 +398,11 @@ def _idle_due() -> bool:
     """True when the idle watch should end voice now. A pause is not idleness: the ear has let go
     of the mic, and the agent is expected to be quiet (text replies, then an ended turn, which the
     Stop hook allows while paused). So a pause restarts both clocks, and voice gets a fresh
-    IDLE_OFF_S and SILENCE_OFF_S after the resume. Ending voice here would also remove the pause."""
+    IDLE_OFF_S and SILENCE_OFF_S after the resume. Ending voice here would also remove the pause.
+    Away (the user is on their phone, lines go there) is exempt the same way."""
     with _calls_lock:
         now = time.time()
-        if _paused():
+        if _paused() or _away_on():
             _calls["last"] = _calls["heard"] = now
             return False
         return _calls["in_flight"] == 0 and now - _calls["last"] > IDLE_OFF_S

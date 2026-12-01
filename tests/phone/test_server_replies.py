@@ -481,5 +481,51 @@ class PauseIdleTests(unittest.TestCase):
             pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
 
 
+@unittest.skipIf(srv is None, SKIP)
+class AwaySilenceTests(unittest.TestCase):
+    """Away is the user out on their phone, not gone quiet: the 20-minute silence auto-off waits
+    until Away ends, and then both clocks start fresh."""
+
+    def setUp(self):
+        saved = (srv._ear["proc"], dict(srv._calls))
+        self.addCleanup(lambda: (srv._ear.update(proc=saved[0]), srv._calls.update(saved[1])))
+        self.addCleanup(lambda: pc.away_path(srv.HOME).unlink(missing_ok=True))
+        self.addCleanup(lambda: srv.DELIVERED.unlink(missing_ok=True))
+        pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+        srv.TURNS.touch()
+        srv._state.update(cursor=None, buffered=[], was_away=False)
+        self.proc = srv._ear["proc"] = StoppableProc()
+        old = time.time() - 2 * srv.SILENCE_OFF_S
+        srv._calls.update(off_why=None, in_flight=0, last=time.time(), heard=old)
+        srv.DELIVERED.write_text(repr(old))
+        pc.write_json(pc.away_path(srv.HOME), pc.away_record(True))
+
+    def test_listen_in_away_does_not_auto_off(self):
+        with mock.patch.object(srv, "_ear_audio_up", return_value=True):
+            self.assertEqual(srv._listen(0), "(silence)")
+        self.assertFalse(self.proc.stopped)
+        self.assertIsNone(srv._calls["off_why"])
+        self.assertTrue(srv._read_session()["on"])
+
+    def test_clock_restarts_when_away_ends(self):
+        with mock.patch.object(srv, "_ear_audio_up", return_value=True):
+            self.assertEqual(srv._listen(0), "(silence)")
+            pc.away_path(srv.HOME).unlink()
+            self.assertEqual(srv._listen(0), "(silence)")      # back: a fresh SILENCE_OFF_S, not an instant off
+        self.assertFalse(self.proc.stopped)
+        self.assertTrue(srv._read_session()["on"])
+        srv._calls["heard"] -= srv.SILENCE_OFF_S + 1
+        srv.DELIVERED.write_text("0")
+        with mock.patch.object(srv, "_ear_audio_up", return_value=True), mock.patch.object(srv, "_metric"):
+            self.assertIn("switched itself off", srv._listen(0))   # and it still fires once quiet again
+        self.assertTrue(self.proc.stopped)
+
+    def test_idle_watch_restarts_both_clocks_in_away(self):
+        srv._calls["last"] = time.time() - 2 * srv.IDLE_OFF_S
+        self.assertFalse(srv._idle_due())
+        self.assertLess(time.time() - srv._calls["last"], 5)
+        self.assertLess(time.time() - srv._calls["heard"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

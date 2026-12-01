@@ -1135,16 +1135,11 @@ class Control(BaseHTTPRequestHandler):
         if not self._local():
             return
         if self.path == "/state":
-            st = {"speaking": self.mouth.speaking, "queued": self.mouth.lines.qsize(),
-                  "paused": paused(), "audio": self.audio.state}
             v = self.voice
-            if v is not None:
-                st.update(user_speaking=v.open and not v.other, other_voices=v.other,
-                          user_speaking_since=v.since if v.open else None)
-            if ROUTER is not None:
-                st.update(route=ROUTER.effective(), away=ROUTER.away_on(),
-                          phone=ROUTER.phone_connected())
-            self._send(st)
+            voice = None if v is None else (v.open and not v.other, v.other, v.since if v.open else None)
+            routing = None if ROUTER is None else (ROUTER.effective(), ROUTER.away_on(), ROUTER.phone_connected())
+            self._send(pc.state_response(self.mouth.speaking, self.mouth.lines.qsize(), paused(),
+                                         self.audio.state, voice, routing))
         else:
             self._send({"error": "not found"}, 404)
 
@@ -1212,14 +1207,14 @@ class Control(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n) or b"{}")
         if self.path == "/say":
             if paused():
-                self._send({"ok": False, "paused": True, "queued": 0})
+                self._send(pc.say_refused(pc.SAY_PAUSED))
                 return
             sink, route = ROUTER.pick_sink() if ROUTER is not None else (self.audio, pc.ROUTE_MAC)
             if sink is None:                            # Away mode with no phone connected
-                self._send({"ok": False, "away": True, "phone": False, "queued": 0})
+                self._send(pc.say_refused(pc.SAY_AWAY))
                 return
             if sink is self.audio and not self.audio.up:
-                self._send({"ok": False, "loading": True, "queued": 0})
+                self._send(pc.say_refused(pc.SAY_LOADING))
                 return
             msg_id = body.get("msg_id")
             try:
@@ -1227,13 +1222,13 @@ class Control(BaseHTTPRequestHandler):
             except pc.ContractError:
                 msg_id = None
             self.mouth.say(body.get("text", ""), msg_id=msg_id, sink=sink, meta=body.get("meta"))
-            self._send({"ok": True, "queued": self.mouth.lines.qsize(), "route": route})
+            self._send(pc.say_queued(self.mouth.lines.qsize(), route))
         elif self.path == "/stop":
             # Only the phone bridge calls /stop: at the start of every press, or from the
             # page's Stop button. Either way the user is at the phone right now.
             if ROUTER is not None:
-                ROUTER.phone_activity(None if body.get("why") == pc.EAR_STOP_BUTTON else "start")
-            self._send({"ok": True, "was_speaking": self.mouth.stop()})
+                ROUTER.phone_activity(None if pc.stop_is_button(body) else "start")
+            self._send(pc.stop_response(self.mouth.stop()))
         else:
             self._send({"error": "not found"}, 404)
 

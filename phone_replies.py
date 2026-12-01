@@ -351,9 +351,9 @@ async def handle_stop(conn: Any, msg: Dict[str, Any]) -> None:
     if port is None:
         return
     try:
-        timeout = aiohttp.ClientTimeout(total=3)
+        timeout = aiohttp.ClientTimeout(total=pc.BRIDGE_TIMEOUT_S)
         async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post("http://127.0.0.1:%d/stop" % port, json={"why": pc.EAR_STOP_BUTTON}) as r:
+            async with s.post(pc.ear_url(port, pc.STOP_PATH), json=pc.stop_request(button=True)) as r:
                 await r.read()
     except Exception:  # noqa: BLE001  best effort
         pass

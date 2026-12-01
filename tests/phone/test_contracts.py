@@ -7,9 +7,24 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+sys.path.insert(0, str(HERE))
+
+from server_home import temp_home  # noqa: E402
+
+try:
+    with temp_home():                       # larmor_server reads ~/.larmor at import
+        import larmor_server as srv
+except Exception as exc:  # noqa: BLE001
+    srv = None
+    SKIP = "needs Larmor's Python 3.12 with mcp: %s" % exc
+else:
+    SKIP = ""
 
 import phone_contracts as pc  # noqa: E402
+import phone_input  # noqa: E402
+import phone_replies  # noqa: E402
 
 
 class TempBase(unittest.TestCase):
@@ -63,6 +78,169 @@ class InjectTests(unittest.TestCase):
 
     def test_url(self):
         self.assertEqual(pc.inject_url(5000, True), "http://127.0.0.1:5000/inject?interrupt=1")
+
+
+class EarApiTests(unittest.TestCase):
+    """/say, /state, /stop: the wire format is the one old processes already speak, so each
+    record is compared with the exact JSON the hand-built dicts used to produce."""
+
+    def wire(self, obj):
+        return json.dumps(json.loads(json.dumps(obj)))     # round trip keeps key order
+
+    def test_urls_and_paths(self):
+        self.assertEqual(pc.ear_url(5000, pc.SAY_PATH), "http://127.0.0.1:5000/say")
+        self.assertEqual(pc.ear_url(5000, pc.STATE_PATH), "http://127.0.0.1:5000/state")
+        self.assertEqual(pc.ear_url(5000, pc.STOP_PATH), "http://127.0.0.1:5000/stop")
+        self.assertEqual((pc.SAY_TIMEOUT_S, pc.STATE_TIMEOUT_S, pc.BRIDGE_TIMEOUT_S), (5, 1, 3))
+
+    def test_say_request(self):
+        meta = {"wall": 1.5, "session_id": "s1", "project": "p"}
+        self.assertEqual(self.wire(pc.say_request("Hi.", "m1", meta)),
+                         '{"text": "Hi.", "msg_id": "m1", "meta": {"wall": 1.5, "session_id": "s1", "project": "p"}}')
+        self.assertEqual(self.wire(pc.say_request("Hi.")), '{"text": "Hi.", "msg_id": null, "meta": null}')
+
+    def test_say_responses(self):
+        self.assertEqual(self.wire(pc.say_refused(pc.SAY_PAUSED)), '{"ok": false, "paused": true, "queued": 0}')
+        self.assertEqual(self.wire(pc.say_refused(pc.SAY_AWAY)),
+                         '{"ok": false, "away": true, "phone": false, "queued": 0}')
+        self.assertEqual(self.wire(pc.say_refused(pc.SAY_LOADING)), '{"ok": false, "loading": true, "queued": 0}')
+        self.assertEqual(self.wire(pc.say_queued(2, pc.ROUTE_PHONE)), '{"ok": true, "queued": 2, "route": "phone"}')
+        with self.assertRaises(pc.ContractError):
+            pc.say_refused("nope")
+
+    def test_stop_records(self):
+        self.assertEqual(self.wire(pc.stop_request()), "{}")
+        self.assertEqual(self.wire(pc.stop_request(button=True)), '{"why": "stop_button"}')
+        self.assertFalse(pc.stop_is_button(pc.stop_request()))
+        self.assertTrue(pc.stop_is_button(pc.stop_request(button=True)))
+        self.assertEqual(self.wire(pc.stop_response(True)), '{"ok": true, "was_speaking": true}')
+
+    def test_state_response(self):
+        self.assertEqual(self.wire(pc.state_response(False, 0, False, "up")),
+                         '{"speaking": false, "queued": 0, "paused": false, "audio": "up"}')
+        full = pc.state_response(True, 2, False, "away", (True, False, 12.5), ("phone", True, True))
+        self.assertEqual(self.wire(full),
+                         '{"speaking": true, "queued": 2, "paused": false, "audio": "away", '
+                         '"user_speaking": true, "other_voices": false, "user_speaking_since": 12.5, '
+                         '"route": "phone", "away": true, "phone": true}')
+        self.assertEqual(list(pc.state_response(False, 0, False, "up", None, ("mac", False, False))),
+                         ["speaking", "queued", "paused", "audio", "route", "away", "phone"])
+
+
+@unittest.skipIf(srv is None, SKIP)
+class ServerBuildsRequestsThroughContractTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(srv, "_ear_port", return_value=5000)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_speak_posts_say_request(self):
+        resp = mock.Mock()
+        resp.json.return_value = pc.say_queued(0, pc.ROUTE_MAC)
+        meta = {"wall": 1.0, "session_id": "s1", "project": "p"}
+        with mock.patch.object(srv, "_record_spoken", return_value="m1"), \
+             mock.patch.dict(srv._spoken_meta, {"m1": meta}), \
+             mock.patch.object(srv.requests, "post", return_value=resp) as post:
+            srv._speak("Hello.", "m1")
+        post.assert_called_once_with(pc.ear_url(5000, pc.SAY_PATH), json=pc.say_request("Hello.", "m1", meta),
+                                     timeout=pc.SAY_TIMEOUT_S)
+        self.assertEqual(post.call_args.args[0], "http://127.0.0.1:5000/say")
+        self.assertEqual(post.call_args.kwargs["timeout"], 5)
+
+    def test_state_reads_use_the_state_url_and_timeout(self):
+        resp = mock.Mock()
+        resp.json.return_value = pc.state_response(False, 0, False, "up", None, ("mac", False, True))
+        with mock.patch.object(srv.requests, "get", return_value=resp) as get, \
+             mock.patch.object(srv, "_ear_alive", return_value=True):
+            self.assertTrue(srv._ear_phone_connected())
+            srv._wait_ear_back(1)
+            srv._ear_audio_up(1)
+            srv._wait_quiet(1)
+        self.assertEqual(get.call_count, 4)
+        for c in get.call_args_list:
+            self.assertEqual(c.args, ("http://127.0.0.1:5000/state",))
+            self.assertEqual(c.kwargs, {"timeout": 1})
+
+
+class FakeSession:
+    """Stands in for aiohttp.ClientSession: records the call, answers the canned body."""
+    calls: list = []
+    body: dict = {}
+
+    def __init__(self, timeout=None):
+        self.timeout = timeout.total
+        self.__class__.timeouts.append(self.timeout)
+
+    timeouts: list = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def _request(self, method, url, json=None):
+        self.__class__.calls.append((method, url, json))
+        body = self.__class__.body
+        resp = mock.Mock()
+
+        async def read_json(content_type=None):
+            return body
+
+        async def read():
+            return b""
+        resp.json, resp.read = read_json, read
+        ctx = mock.MagicMock()
+
+        async def enter(*a):
+            return resp
+
+        async def leave(*a):
+            return False
+        ctx.__aenter__, ctx.__aexit__ = enter, leave
+        return ctx
+
+    def post(self, url, json=None):
+        return self._request("POST", url, json)
+
+    def get(self, url):
+        return self._request("GET", url)
+
+
+class BridgeBuildsRequestsThroughContractTests(TempBase):
+    def setUp(self):
+        super().setUp()
+        pc.write_json(pc.ear_info_path(self.base), {"port": 5000, "pid": 1})
+        FakeSession.calls, FakeSession.timeouts = [], []
+
+    def run_async(self, coro):
+        import asyncio
+        return asyncio.run(coro)
+
+    def test_press_stop_posts_the_empty_stop_request(self):
+        FakeSession.body = pc.stop_response(True)
+        with mock.patch.object(phone_input.aiohttp, "ClientSession", FakeSession):
+            self.assertTrue(self.run_async(phone_input.stop_ear_mouth(self.base)))
+        self.assertEqual(FakeSession.calls, [("POST", pc.ear_url(5000, pc.STOP_PATH), pc.stop_request())])
+        self.assertEqual(FakeSession.calls[0][1:], ("http://127.0.0.1:5000/stop", {}))
+        self.assertEqual(FakeSession.timeouts, [3])
+
+    def test_mac_is_speaking_gets_state(self):
+        FakeSession.body = pc.state_response(True, 0, False, "up", None, (pc.ROUTE_MAC, False, False))
+        with mock.patch.object(phone_input.aiohttp, "ClientSession", FakeSession):
+            self.assertTrue(self.run_async(phone_input.mac_is_speaking(self.base)))
+        self.assertEqual(FakeSession.calls, [("GET", "http://127.0.0.1:5000/state", None)])
+        self.assertEqual(FakeSession.timeouts, [3])
+
+    def test_stop_button_posts_the_button_stop_request(self):
+        conn = mock.Mock(base=self.base)
+        conn.send = mock.AsyncMock()
+        with mock.patch.object(phone_replies.aiohttp, "ClientSession", FakeSession), \
+             mock.patch.object(phone_replies, "_st", return_value=mock.Mock(plays={}, live=None)):
+            self.run_async(phone_replies.handle_stop(conn, {}))
+        self.assertEqual(FakeSession.calls, [("POST", pc.ear_url(5000, pc.STOP_PATH), pc.stop_request(button=True))])
+        self.assertEqual(FakeSession.calls[0][2], {"why": "stop_button"})
+        self.assertEqual(FakeSession.timeouts, [3])
 
 
 class RecordTests(TempBase):

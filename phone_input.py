@@ -36,7 +36,7 @@ MAX_PRESS_S = 60.0                                   # same cap as the ear's MAX
 MAX_PRESS_BYTES = int(MAX_PRESS_S * pc.PTT_RATE) * 2
 MIN_PRESS_BYTES = int(pc.MIN_SPEECH_S * pc.PTT_RATE) * 2   # less than this cannot hold 0.3 s of speech
 INJECT_TIMEOUT_S = 90                                # VAD plus a cold transcribe
-LOCAL_TIMEOUT_S = 3
+LOCAL_TIMEOUT_S = pc.BRIDGE_TIMEOUT_S
 
 
 class EarUnavailable(Exception):
@@ -167,7 +167,7 @@ async def stop_ear_mouth(base: Optional[Any] = None) -> bool:
         return False
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=LOCAL_TIMEOUT_S)) as session:
-            async with session.post("http://127.0.0.1:%d/stop" % port, json={}) as resp:
+            async with session.post(pc.ear_url(port, pc.STOP_PATH), json=pc.stop_request()) as resp:
                 return bool((await resp.json(content_type=None)).get("was_speaking"))
     except Exception:  # noqa: BLE001  (refused, timed out, bad body: all mean "not speaking")
         return False
@@ -287,7 +287,7 @@ async def mac_is_speaking(base: Optional[Any] = None) -> bool:
         return False
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=LOCAL_TIMEOUT_S)) as session:
-            async with session.get("http://127.0.0.1:%d/state" % port) as resp:
+            async with session.get(pc.ear_url(port, pc.STATE_PATH)) as resp:
                 st = await resp.json(content_type=None)
     except Exception:  # noqa: BLE001
         return False

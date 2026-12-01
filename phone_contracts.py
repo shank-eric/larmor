@@ -164,6 +164,76 @@ def inject_response(ok: bool, text: str = "", dropped: Optional[str] = None) -> 
     return {"ok": bool(ok), "text": text, "dropped": dropped}
 
 
+# ----------------------------------------------- ear /say, /state, /stop ----
+# Wire format is fixed: old and new processes (server, bridge, ear) talk to each other
+# across restarts, so paths, methods, JSON keys and key order do not change.
+EAR_HOST = "127.0.0.1"
+SAY_PATH = "/say"
+STATE_PATH = "/state"
+STOP_PATH = "/stop"
+SAY_TIMEOUT_S = 5                   # the MCP server's POST /say
+STATE_TIMEOUT_S = 1                 # the MCP server's GET /state
+BRIDGE_TIMEOUT_S = 3                # the phone bridge's /stop and /state calls
+SAY_PAUSED = "paused"
+SAY_AWAY = "away"
+SAY_LOADING = "loading"
+SAY_REFUSALS = (SAY_PAUSED, SAY_AWAY, SAY_LOADING)
+
+
+def ear_url(ear_port: int, path: str) -> str:
+    """Request URL on the ear's control port (SAY_PATH, STATE_PATH or STOP_PATH)."""
+    return "http://%s:%d%s" % (EAR_HOST, ear_port, path)
+
+
+def say_request(text: str, msg_id: Optional[str] = None, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """POST /say body: {text, msg_id, meta: {wall, session_id, project} | null}."""
+    return {"text": text, "msg_id": msg_id, "meta": meta}
+
+
+def say_refused(reason: str) -> Dict[str, Any]:
+    """/say answer when nothing was queued: paused, away (no phone connected) or loading."""
+    if reason == SAY_PAUSED:
+        return {"ok": False, "paused": True, "queued": 0}
+    if reason == SAY_AWAY:
+        return {"ok": False, "away": True, "phone": False, "queued": 0}
+    if reason == SAY_LOADING:
+        return {"ok": False, "loading": True, "queued": 0}
+    raise ContractError("bad say refusal: %r" % (reason,))
+
+
+def say_queued(queued: int, route: str) -> Dict[str, Any]:
+    """/say answer when the line was queued: {ok, queued (lines ahead), route}."""
+    return {"ok": True, "queued": queued, "route": route}
+
+
+def stop_request(button: bool = False) -> Dict[str, Any]:
+    """POST /stop body: {} for a push-to-talk press starting, {why: "stop_button"} from the page's Stop."""
+    return {"why": EAR_STOP_BUTTON} if button else {}
+
+
+def stop_is_button(body: Dict[str, Any]) -> bool:
+    """Ear side of stop_request: True when the Stop button sent it."""
+    return body.get("why") == EAR_STOP_BUTTON
+
+
+def stop_response(was_speaking: bool) -> Dict[str, Any]:
+    """/stop answer: {ok, was_speaking}."""
+    return {"ok": True, "was_speaking": bool(was_speaking)}
+
+
+def state_response(speaking: bool, queued: int, paused: bool, audio: str,
+                   voice: Optional[tuple] = None, routing: Optional[tuple] = None) -> Dict[str, Any]:
+    """GET /state answer. audio: starting | up | paused | away. voice (when the mic is
+    listening): (user_speaking, other_voices, user_speaking_since). routing (when the
+    router is up): (route, away, phone). Clients read it with .get() and a default."""
+    st: Dict[str, Any] = {"speaking": speaking, "queued": queued, "paused": paused, "audio": audio}
+    if voice is not None:
+        st.update(user_speaking=voice[0], other_voices=voice[1], user_speaking_since=voice[2])
+    if routing is not None:
+        st.update(route=routing[0], away=routing[1], phone=routing[2])
+    return st
+
+
 # ------------------------------------------------------------ route/away ----
 ROUTE_PHONE = "phone"
 ROUTE_MAC = "mac"

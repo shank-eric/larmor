@@ -362,7 +362,7 @@ def _ear_audio_up(max_s: float) -> bool:
     end = time.time() + max_s
     while True:
         try:
-            st = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1).json()
+            st = requests.get(pc.ear_url(_ear_port(), pc.STATE_PATH), timeout=pc.STATE_TIMEOUT_S).json()
         except Exception:  # noqa: BLE001
             return True                          # let the real call report what's wrong
         if st.get("audio", "up") in ("up", "away"):   # away: the Mac audio is closed on purpose
@@ -546,9 +546,9 @@ def _notify_event(kind: str, msg_id: str | None = None) -> None:
 def _speak(text: str, msg_id: str | None = None) -> str:
     msg_id = _record_spoken(text, pc.ST_QUEUED, msg_id)
     try:
-        r = requests.post(f"http://127.0.0.1:{_ear_port()}/say",
-                          json={"text": text, "msg_id": msg_id, "meta": _spoken_meta.get(msg_id)},
-                          timeout=5)
+        r = requests.post(pc.ear_url(_ear_port(), pc.SAY_PATH),
+                          json=pc.say_request(text, msg_id, _spoken_meta.get(msg_id)),
+                          timeout=pc.SAY_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001
         return f"speak failed: {e}"
     try:
@@ -651,7 +651,7 @@ def _wait_quiet(max_s: float) -> None:
     end = time.time() + max_s
     while _ear_alive() and time.time() < end:
         try:
-            r = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1)
+            r = requests.get(pc.ear_url(_ear_port(), pc.STATE_PATH), timeout=pc.STATE_TIMEOUT_S)
             if not r.json().get("speaking"):
                 return
         except Exception:  # noqa: BLE001
@@ -732,7 +732,7 @@ def _wait_ear_back(max_s: float) -> None:
     end = time.time() + max_s
     while _ear_alive() and time.time() < end:
         try:
-            r = requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1)
+            r = requests.get(pc.ear_url(_ear_port(), pc.STATE_PATH), timeout=pc.STATE_TIMEOUT_S)
             if not r.json().get("away"):
                 return
         except Exception:  # noqa: BLE001
@@ -745,7 +745,7 @@ def _ear_phone_connected() -> bool:
     if not _ear_alive():
         return False
     try:
-        return bool(requests.get(f"http://127.0.0.1:{_ear_port()}/state", timeout=1).json().get("phone"))
+        return bool(requests.get(pc.ear_url(_ear_port(), pc.STATE_PATH), timeout=pc.STATE_TIMEOUT_S).json().get("phone"))
     except Exception:  # noqa: BLE001
         return False
 

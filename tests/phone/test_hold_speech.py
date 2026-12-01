@@ -115,6 +115,44 @@ class HoldTests(replies.Base if replies is not None else unittest.TestCase):
         self.assertIn("cap", line)
         self.assertEqual(self.voice.released, self.voice.seg)
 
+    def held_until(self, windowed, cap_at):
+        """Hold a line over a segment that never closes, on a clock the test moves; True if the
+        cap let it start once the clock read `cap_at` s (False: still held at the end)."""
+        now = [0.0]
+        self.mouth.clock = lambda: now[0]
+        self.voice.set(True, windowed=windowed)
+        self.mouth.say("One here.", msg_id="m1")
+        self.wait(lambda: self.mouth.holding)
+        now[0] = cap_at - 0.1
+        time.sleep(0.2)                     # several 20 ms polls of the hold loop
+        self.assertTrue(self.mouth.holding, "held until the cap")
+        self.assertEqual(self.voice.released, -1)
+        now[0] = cap_at + 0.1
+        self.finished("m1")
+        self.assertIn("cap", self.held_logs()[0])
+        self.assertEqual(self.voice.released, self.voice.seg)
+
+    def test_with_no_windows_the_cap_is_8_s(self):
+        self.held_until(windowed=False, cap_at=ear.HOLD_NO_WINDOWS_S)
+        self.assertEqual(ear.HOLD_NO_WINDOWS_S, 8.0)
+
+    def test_with_windows_the_cap_is_20_s(self):
+        self.held_until(windowed=True, cap_at=ear.HOLD_MAX_S)
+        self.assertEqual(ear.HOLD_MAX_S, 20.0)
+
+    def test_with_windows_it_is_still_held_at_8_s(self):
+        now = [0.0]
+        self.mouth.clock = lambda: now[0]
+        self.voice.set(True, windowed=True)
+        self.mouth.say("One here.", msg_id="m1")
+        self.wait(lambda: self.mouth.holding)
+        now[0] = ear.HOLD_NO_WINDOWS_S + 1.0
+        time.sleep(0.3)
+        self.assertTrue(self.mouth.holding)
+        self.assertEqual(self.sink.samples(), 0)
+        self.voice.set(False)               # release the held line so its thread ends
+        self.finished("m1")
+
     def test_a_line_queued_in_silence_plays_at_once(self):
         self.mouth.say("One here.", msg_id="m1")
         self.finished("m1")
@@ -248,11 +286,14 @@ class FakeSpeaker:
 class SpyVoice(ear.UserVoice if ear is not None else object):
     """UserVoice that notes, as each segment's frames go by, whether a line would be held."""
     trace = []
+    windowed = set()
 
-    def set(self, open_, other=False, now=None):
-        super().set(open_, other, now)
+    def set(self, open_, other=False, now=None, windowed=True):
+        super().set(open_, other, now, windowed)
         n = FakeWindows.made[-1].n if FakeWindows.made else 0
         SpyVoice.trace.append((self.seg, self.open, self.holds(), n))
+        if open_:
+            SpyVoice.windowed.add(self.windowed)
 
 
 @unittest.skipIf(ear is None, SKIP)
@@ -277,6 +318,7 @@ class MainHoldTests(unittest.TestCase):
                                                     self.base / "paused", self.base)
         ear.UserVoice = SpyVoice
         SpyVoice.trace = []
+        SpyVoice.windowed = set()
         FakeWindows.made = []
         self.servers = []
         real = ear.ThreadingHTTPServer
@@ -354,6 +396,7 @@ class MainHoldTests(unittest.TestCase):
         frames = self.open_frames(trace)
         self.assertTrue(frames)
         self.assertTrue(all(holds for holds, n in frames))
+        self.assertEqual(SpyVoice.windowed, {False})    # so the hold's cap is the short one
 
 
 if __name__ == "__main__":

@@ -151,8 +151,10 @@ COMMIT_S = float(os.getenv("LARMOR_BARGE_COMMIT_S", "0.9"))  # this much voice -
 PROBE_AFTER_S = 0.30              # a paused blip that's gone quiet this long gets transcribed
 REWIND_S = 0.30                   # resume a little before the pause point
 # A queued line waits to start while the user's Mac-mic segment is open (UserVoice), at most
-# this long, so a TV that never pauses can't hold a line forever. Once per segment.
+# this long, so a TV that never pauses can't hold a line forever. Once per segment. With no
+# speaker windows (the gate off) nothing releases a TV early, so the cap is shorter.
 HOLD_MAX_S = 20.0
+HOLD_NO_WINDOWS_S = 8.0
 BACKCHANNEL = {"mm", "mmm", "hmm", "mhm", "mm-hmm", "mmhmm", "uh-huh", "uh", "um", "yeah", "yes",
                "yep", "ok", "okay", "right", "sure", "cool", "nice", "got it", "i see", "sorry",
                "ah", "oh", "huh", "hm", "aha", "great", "alright", "all right"}
@@ -644,16 +646,20 @@ class UserVoice:
     """Is a Mac-mic VAD segment open? The main loop sets it once per frame, the play loop and
     GET /state read it. `seg` counts segments. `other`: the segment's speaker windows already say
     other voices (a run of drop_min_s), so it is the TV and holds nothing. `released`: the
-    segment whose hold is over (the cap passed, or its turn went out), so nothing more waits on it."""
+    segment whose hold is over (the cap passed, or its turn went out), so nothing more waits on it.
+    `windowed`: speaker windows are running (the gate is on), which pick the TV out early, so the
+    long cap applies; without them only the short one."""
 
     def __init__(self):
         self.open = False
         self.other = False
+        self.windowed = True
         self.seg = 0
         self.since = 0.0
         self.released = -1
 
-    def set(self, open_: bool, other: bool = False, now=None):
+    def set(self, open_: bool, other: bool = False, now=None, windowed: bool = True):
+        self.windowed = bool(windowed)
         if open_ and not self.open:
             self.seg += 1
             self.since = time.time() if now is None else now
@@ -666,11 +672,16 @@ class UserVoice:
     def holds(self) -> bool:
         return self.open and not self.other and self.released != self.seg
 
+    def cap_s(self) -> float:
+        return HOLD_MAX_S if self.windowed else min(HOLD_MAX_S, HOLD_NO_WINDOWS_S)
+
 
 class Mouth:
     """Renders sentences with the engine and feeds them to a sink as the audio streams
     in, one sentence ahead, paced to real time so a flush loses almost nothing. Each
     message plays on the sink it was queued with: the Mac's Audio or the PhoneSink."""
+
+    clock = staticmethod(time.time)     # the hold cap's time source (a test swaps it)
 
     def __init__(self, sink, base=None, voice=None):
         self.sink = sink                # the default output: the Mac's Audio
@@ -941,18 +952,18 @@ class Mouth:
 
     def _hold_for_user(self, line: Line, sink):
         """Wait before a message's first sentence while the user is talking into the Mac mic, up
-        to HOLD_MAX_S (then that segment holds no more lines). Not for the phone, for later
+        to voice.cap_s() (then that segment holds no more lines). Not for the phone, for later
         sentences of a message already playing, or for the resume nudge. A stop ends the wait."""
         voice = self.voice
         if (voice is None or sink is not self.sink or line.msg is None or self.stream_msg is line.msg
                 or not voice.holds()):
             return
-        t0 = time.time()
+        t0 = self.clock()
         seg, why = voice.seg, "segment closed"
         self.holding = True
         try:
             while line.gen == self.gen and voice.holds():
-                if time.time() - t0 >= HOLD_MAX_S:
+                if self.clock() - t0 >= voice.cap_s():
                     voice.released, why = voice.seg, "cap"
                     break
                 time.sleep(0.02)
@@ -961,7 +972,7 @@ class Mouth:
                     why = "turn emitted" if voice.released == seg else "other voices"
         finally:
             self.holding = False
-        log(f"held a line {time.time() - t0:.1f} s while the user was talking ({why}): {line.text[:40]!r}")
+        log(f"held a line {self.clock() - t0:.1f} s while the user was talking ({why}): {line.text[:40]!r}")
 
     def _play_loop(self):
         while True:
@@ -1488,7 +1499,8 @@ def main():
                     # in this frame) doesn't release it: that is his voice dipping, not the TV.
                     voice.set(in_speech, in_speech and windows is not None
                               and other_run_counts(windows.other_run_s(), other_pc, windows.drop_min_s,
-                                                   judges_run(windows)))
+                                                   judges_run(windows)),
+                              windowed=windows is not None)
                     p = vad(fr)
                     if not in_speech:
                         pre.append(fr)

@@ -17,22 +17,16 @@ larmor_audio is stopped, so the mic and speaker are released for other apps (an 
 VoiceProcessingIO unit turns their mic down ~40 dB). No barge-in, no transcription, no
 turns, nothing kept for later. On resume a fresh larmor_audio starts (about a second).
 
-Phone (larmor_phone.py, when paired): replies go where the question came from. After a
-phone turn they stream to the phone bridge's local sink instead of the speaker; after a
-Mac-mic turn, back to the Mac. Away mode (~/.larmor/away) sends all of them to the phone
-and releases the Mac audio the way pause does, without pausing. Each message's 24 kHz
-audio is cached in ~/.larmor/spoken/ and its status appended to spoken.jsonl. See Router.
+Each message's status is appended to ~/.larmor/spoken.jsonl.
 
 Control (HTTP on 127.0.0.1, port written to ~/.larmor/ear.json):
     POST /say  {"text": "...", "msg_id": "...", "meta": {wall, session_id, project}}
-                                 queue a line (refused while paused or while the mic reopens,
-                                 and in Away mode while no phone is connected)
+                                 queue a line (refused while paused or while the mic reopens)
     POST /stop                   stop talking now, drop anything queued
     GET  /state                  {"speaking": bool, "queued": n, "paused": bool,
-                                  "audio": "starting"|"up"|"paused"|"away",
-                                  "route": "mac"|"phone", "away": bool, "phone": bool}
+                                  "audio": "starting"|"up"|"paused",
+                                  "user_speaking": bool, "user_speaking_since": t}
 """
-import asyncio
 import json
 import os
 import queue
@@ -44,15 +38,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional, Protocol
-from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import onnxruntime as ort
 import requests
 import soxr
 
-import phone_contracts as pc
+import larmor_common as lc
 from smart_turn import SmartTurn
 
 SR = 16000
@@ -61,7 +53,7 @@ CTX = 64                          # v5 wants the previous 64 samples prepended
 HERE = Path(__file__).resolve().parent
 VAD_MODEL = os.getenv("LARMOR_VAD_MODEL", str(HERE / "models" / "silero_vad.onnx"))
 AUDIO_BIN = os.getenv("LARMOR_AUDIO_BIN", str(HERE / "native" / "larmor_audio"))
-ENGINE = pc.ENGINE_URL            # engine/larmor_engine.py
+ENGINE = lc.ENGINE_URL            # engine/larmor_engine.py
 OUT = Path(os.getenv("LARMOR_TURNS", os.path.expanduser("~/.larmor/turns.jsonl")))
 INFO = Path(os.path.expanduser("~/.larmor/ear.json"))
 PAUSED = Path(os.path.expanduser("~/.larmor/paused"))   # the user's pause toggle (menu bar)
@@ -121,14 +113,7 @@ STREAM = os.getenv("LARMOR_TTS_STREAM", "1") != "0"   # 0: wait for whole senten
 PARENT = int(os.getenv("LARMOR_PARENT_PID", "0"))
 SENT = re.compile(r"(?<=[.!?…])\s+")
 
-# Phone. BASE is the Larmor home for route, away, spoken.jsonl and the audio cache
-# (None means ~/.larmor). The Mac mic hears the user talking into the phone and the
-# phone's speaker, with no echo-cancellation reference for either, so Mac-mic speech
-# that starts within QUIET_S of phone activity is not a turn (see Router).
-BASE = None
-QUIET_S = float(os.getenv("LARMOR_PHONE_QUIET_S", "2.0"))
-PRESS_OPEN_S = 20.0               # a press with no /inject after this long was abandoned
-ROUTER = None                     # the Router, set in main(); None means Mac only, as before
+BASE = None                       # the Larmor home for spoken.jsonl (None means ~/.larmor)
 
 
 def log(*a):
@@ -169,8 +154,6 @@ def emit(ev: dict):
     OUT.parent.mkdir(exist_ok=True)
     with OUT.open("a") as f:
         f.write(json.dumps(ev) + "\n")
-    if ROUTER is not None and ev.get("type") == "turn":
-        ROUTER.note_turn(ev.get("channel"))     # reply where asked
 
 
 def paused() -> bool:
@@ -185,18 +168,6 @@ def parent_alive() -> bool:
         return True
     except OSError:
         return False
-
-
-class Sink(Protocol):
-    """Where Mouth sends 16-bit PCM. Audio (the VPIO helper) is one; PhoneSink is the
-    other. Mouth needs these three members, and calls begin(msg_id) and end(msg_id)
-    around each message when a sink has them (the phone's audio_start and audio_end)."""
-
-    ref_rate: Optional[int]             # sample rate the sink plays at; None until known
-
-    def play(self, pcm_i16: bytes) -> None: ...
-
-    def flush(self) -> None: ...
 
 
 class Audio:
@@ -310,220 +281,19 @@ class Audio:
         self.stop("stopped")
 
 
-class PhoneSink:
-    """Mouth's other output: 24 kHz frames to the phone bridge's local sink
-    (ws://127.0.0.1:<sink_port>/sink), which relays them to the paired phone. The bridge
-    tells us whether a phone page is connected. While the bridge isn't running this
-    retries quietly every couple of seconds and drops whatever it's handed."""
-
-    ref_rate = pc.TTS_RATE
-
-    def __init__(self, url: str, on_activity=None, retry_s: float = 2.0):
-        self.url, self.on_activity, self.retry_s = url, on_activity, retry_s
-        self.up = False                 # our socket to the bridge is open
-        self.connected = False          # ...and the bridge says a phone page is connected
-        self._open = None               # msg id of the audio stream the phone is playing
-        self._q = None
-        self._loop = asyncio.new_event_loop()
-        threading.Thread(target=self._loop.run_until_complete, args=(self._main(),),
-                         daemon=True).start()
-
-    def begin(self, msg_id: str):
-        self._open = msg_id
-        self._put(pc.encode_msg(pc.S_AUDIO_START, msg_id=msg_id, rate=self.ref_rate))
-
-    def end(self, msg_id: str):
-        if self._open == msg_id:
-            self._open = None
-            self._put(pc.encode_msg(pc.S_AUDIO_END, msg_id=msg_id))
-
-    def play(self, pcm_i16: bytes):
-        if self._open is None:
-            self.begin("e%x" % time.time_ns())
-        self._put(bytes(pcm_i16))
-        if self.on_activity is not None:
-            self.on_activity()
-
-    def flush(self):
-        self._open = None
-        self._put(pc.encode_msg(pc.S_FLUSH))
-
-    def _put(self, item):
-        q = self._q
-        if q is not None and self.up:
-            try:
-                self._loop.call_soon_threadsafe(q.put_nowait, item)
-            except RuntimeError:        # loop closed
-                pass
-
-    async def _main(self):
-        import aiohttp
-        while True:
-            try:
-                async with aiohttp.ClientSession() as s:
-                    async with s.ws_connect(self.url, heartbeat=20) as ws:
-                        q = asyncio.Queue()
-                        sender = asyncio.ensure_future(self._send(ws, q))
-                        self._q, self.up = q, True
-                        try:
-                            async for m in ws:
-                                if m.type != aiohttp.WSMsgType.TEXT:
-                                    continue
-                                try:
-                                    d = json.loads(m.data)
-                                except ValueError:
-                                    continue
-                                if isinstance(d, dict) and d.get("type") == pc.SINK_PHONE:
-                                    self.connected = bool(d.get("connected"))
-                        finally:
-                            sender.cancel()
-            except Exception:  # noqa: BLE001  (no bridge, or it went away)
-                pass
-            finally:
-                self.up = self.connected = False
-                self._q, self._open = None, None
-            await asyncio.sleep(self.retry_s)
-
-    @staticmethod
-    async def _send(ws, q):
-        while True:
-            item = await q.get()
-            if isinstance(item, bytes):
-                await ws.send_bytes(item)
-            else:
-                await ws.send_str(item)
-
-
-class Router:
-    """Where replies play, and which Mac-mic turns are really the user talking to the Mac.
-
-    Reply where asked: a phone turn sends the next replies to the phone (when its page is
-    connected), a Mac-mic turn sends them to the Mac. Away mode (~/.larmor/away) sends
-    every reply to the phone, or nowhere while it isn't connected. The effective route is
-    written to ~/.larmor/route for the bridge.
-
-    The phone floor: the Mac mic hears the user speaking into the phone, and the phone's
-    speaker, and VPIO has no reference for either. So a Mac-mic turn counts only when its
-    speech started at least QUIET_S after the last phone activity (a press starting or
-    ending, a phone turn, a frame sent to the phone) and no press is open. Mac-mic
-    barge-in is off on the same terms. With no phone in use none of this ever fires."""
-
-    def __init__(self, audio, phone=None, base=None, quiet_s: float = QUIET_S):
-        self.audio, self.phone, self.base, self.quiet_s = audio, phone, base, quiet_s
-        self.reply_to = pc.ROUTE_MAC
-        self.last_phone = 0.0           # wall time of the last phone activity
-        self.press_at = self.press_end = 0.0
-        self._away = pc.away_record(False)
-        self._away_read = -1.0
-        self._written = None
-        self._write_lock = threading.Lock()   # the HTTP threads and the main loop all ask
-        self.away()
-        self._write_route()
-
-    def away(self) -> dict:
-        """The away record, re-read at most every 0.1 s (the main loop asks per mic chunk).
-        When Away ends, replies go to the Mac: the user is back, so the agent's "welcome
-        back" line plays where they are, not on the phone of the last phone turn."""
-        now = time.monotonic()
-        if now - self._away_read >= 0.1:
-            self._away_read = now
-            was_away = self._away["on"]
-            self._away = pc.read_away(self.base)
-            if was_away and not self._away["on"]:
-                self.reply_to = pc.ROUTE_MAC
-                log("away mode ended, replies go to the Mac")
-            self._write_route()
-        return self._away
-
-    def away_on(self) -> bool:
-        return bool(self.away()["on"])
-
-    def mac_released(self) -> bool:
-        a = self.away()
-        return bool(a["on"] and not a["keep_mac_mic"])
-
-    def phone_connected(self) -> bool:
-        return bool(self.phone is not None and self.phone.connected)
-
-    def effective(self) -> str:
-        return pc.ROUTE_PHONE if self._away["on"] else self.reply_to
-
-    def pick_sink(self):
-        """(sink, route) for the next /say. sink None: Away, and no phone to send it to."""
-        if self.away_on():
-            return (self.phone if self.phone_connected() else None), pc.ROUTE_PHONE
-        if self.reply_to == pc.ROUTE_PHONE and self.phone_connected():
-            return self.phone, pc.ROUTE_PHONE
-        return self.audio, pc.ROUTE_MAC
-
-    def phone_activity(self, press=None, now=None):
-        """press: "start" (the bridge's /stop as a press begins), "end" (/inject), or None."""
-        now = time.time() if now is None else now
-        self.last_phone = now
-        if press == "start":
-            self.press_at = now
-        elif press == "end":
-            self.press_end = now
-
-    def press_open(self, now: float) -> bool:
-        return self.press_at > self.press_end and now - self.press_at < PRESS_OPEN_S
-
-    def phone_busy(self, now=None) -> bool:
-        now = time.time() if now is None else now
-        return self.press_open(now) or now - self.last_phone < self.quiet_s
-
-    def mic_turn_ok(self, t_speech: float, now=None) -> bool:
-        """A Mac-mic turn whose speech began at t_speech: is it the user talking to the Mac?"""
-        now = time.time() if now is None else now
-        return not self.press_open(now) and self.last_phone < t_speech - self.quiet_s
-
-    def mic_barge_in_ok(self, now=None) -> bool:
-        return self.effective() == pc.ROUTE_MAC and not self.phone_busy(now)
-
-    def note_turn(self, channel):
-        if channel == pc.TURN_CHANNEL:
-            self.reply_to = pc.ROUTE_PHONE
-            self.phone_activity()
-        elif channel == "mic":
-            # Not the end of Away mode, even with keep_mac_mic: the TV or someone else in
-            # the room also makes Mac-mic turns. The agent ends it with set_away(False)
-            # when it hears the user say they're back.
-            self.reply_to = pc.ROUTE_MAC
-        self._write_route()
-
-    def _write_route(self):
-        with self._write_lock:
-            route = self.effective()
-            if route == self._written:
-                return
-            try:
-                pc.write_json(pc.route_path(self.base), pc.route_record(route))
-                self._written = route
-                log(f"replies go to the {route}")
-            except OSError as e:
-                log("route write failed:", e)
-
-
 def is_backchannel(text: str) -> bool:
     t = re.sub(r"[^a-z' -]", "", text.lower()).strip()
     return not t or t in BACKCHANNEL or all(w in BACKCHANNEL for w in t.split())
 
 
-def _i16(y: np.ndarray) -> bytes:
-    return (np.clip(y, -1, 1) * 32767).astype("<i2").tobytes()
-
-
 class Line:
     """One sentence's audio at its sink's rate. The render loop appends to it as the
-    engine streams pieces; the play loop reads it while it grows. raw keeps the same
-    sentence at 24 kHz for the message's audio cache."""
+    engine streams pieces; the play loop reads it while it grows."""
 
     def __init__(self, gen: int, text: str, sink=None, msg=None):
         self.gen, self.text, self.sink, self.msg = gen, text, sink, msg
         self.pcm = np.zeros(0, dtype=np.int16)
-        self.raw = bytearray()
         self.done = False
-        self.whole = False              # rendered to its end: not stopped, no engine error
 
     def add(self, y: np.ndarray):
         if len(y):
@@ -531,18 +301,15 @@ class Line:
 
 
 class Msg:
-    """One /say call: its sentences, its audio cache file and its spoken.jsonl status.
-    Only a message the MCP server named (msg_id) is cached and recorded."""
+    """One /say call: its sentences and its spoken.jsonl status.
+    Only a message the MCP server named (msg_id) is recorded."""
 
     def __init__(self, msg_id: str, text: str, n: int, meta=None, record: bool = True):
         self.id, self.text, self.n = msg_id, text, n
         self.meta = meta if isinstance(meta, dict) else {}
         self.record = record
-        self.rendered = self.played = 0
+        self.played = 0
         self.failed = 0                 # sentences the engine failed to render
-        self.part = None                # the open <id>.pcm.part while rendering
-        self.whole = True               # every sentence so far rendered whole
-        self.cached = False             # <id>.pcm is complete
         self.closed = False             # final status written
 
 
@@ -572,9 +339,8 @@ class UserVoice:
 
 
 class Mouth:
-    """Renders sentences with the engine and feeds them to a sink as the audio streams
-    in, one sentence ahead, paced to real time so a flush loses almost nothing. Each
-    message plays on the sink it was queued with: the Mac's Audio or the PhoneSink."""
+    """Renders sentences with the engine and feeds them to a sink (the Mac's Audio) as the
+    audio streams in, one sentence ahead, paced to real time so a flush loses almost nothing."""
 
     clock = staticmethod(time.time)     # the hold cap's time source (a test swaps it)
 
@@ -583,7 +349,7 @@ class Mouth:
         self.voice = voice              # UserVoice: hold a message's start while the user talks
         self.holding = False            # a line is waiting for the user to stop talking
         self.cur_sink = sink            # where the line playing now (or last) went
-        self.base = base                # Larmor home for spoken.jsonl and the cache
+        self.base = base                # Larmor home for spoken.jsonl
         self.lines: queue.Queue = queue.Queue()
         self.rendered: queue.Queue = queue.Queue(maxsize=2)
         self.gen = 0                    # bumped on stop: anything older is dropped
@@ -600,7 +366,7 @@ class Mouth:
         self.hist_sink = None
         self.msg_lock = threading.Lock()
         self.open_msgs = {}             # id -> Msg not yet spoken or cut off
-        self.stream_msg = None          # the message the sink has had begin() for
+        self.stream_msg = None          # the message whose first line has started playing
         threading.Thread(target=self._render_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
 
@@ -641,16 +407,16 @@ class Mouth:
         except queue.Full:
             pass                        # a line is waiting; it replays the tail first
 
-    def say(self, text: str, msg_id=None, sink=None, meta=None):
+    def say(self, text: str, msg_id=None, meta=None):
         sents = [s.strip() for s in SENT.split(text.strip()) if s.strip()]
         msg = Msg(msg_id or "e%x" % time.time_ns(), text.strip(), len(sents), meta, msg_id is not None)
         if not sents:
-            self._close(msg, pc.ST_SPOKEN)          # nothing to say, nothing to wait for
+            self._close(msg, lc.ST_SPOKEN)          # nothing to say, nothing to wait for
             return
         with self.msg_lock:
             self.open_msgs[msg.id] = msg
         for s in sents:
-            self.lines.put((self.gen, s, sink or self.sink, msg))
+            self.lines.put((self.gen, s, self.sink, msg))
 
     def stop(self) -> bool:
         was = self.speaking
@@ -670,10 +436,10 @@ class Mouth:
         with self.msg_lock:
             cut, self.open_msgs = list(self.open_msgs.values()), {}
         for m in cut:
-            self._close(m, pc.ST_CUT_OFF)
+            self._close(m, lc.ST_CUT_OFF)
         return was
 
-    # ── messages: status and audio cache ─────────────────────────────────────
+    # ── messages: status ─────────────────────────────────────
 
     def _close(self, msg: Msg, status: str):
         """Write a message's final status once: spoken, cut_off by a stop, or not_spoken_failed."""
@@ -682,54 +448,14 @@ class Mouth:
                 return
             msg.closed = True
             self.open_msgs.pop(msg.id, None)
-            if msg.part is not None:                # stopped mid-render: the .part stays
-                msg.part.close()
-                msg.part = None
-                msg.whole = False
         if not msg.record:
             return
         try:
-            pc.append_jsonl(pc.spoken_log_path(self.base), pc.spoken_record(
+            lc.append_jsonl(lc.spoken_log_path(self.base), lc.spoken_record(
                 msg.id, msg.text, status, wall=msg.meta.get("wall"),
-                session_id=msg.meta.get("session_id"), project=msg.meta.get("project"),
-                audio=msg.id + pc.PCM_EXT if msg.cached else None, complete=msg.cached))
+                session_id=msg.meta.get("session_id"), project=msg.meta.get("project")))
         except Exception as e:  # noqa: BLE001  never let bookkeeping stop the voice
             log("spoken.jsonl write failed:", e)
-
-    def _cache_line(self, line: Line):
-        """Append a rendered sentence's 24 kHz audio to its message's <id>.pcm.part, and
-        rename that to <id>.pcm once every sentence is in. Anything cut short leaves the
-        .part incomplete, so Play re-synthesizes instead."""
-        msg = line.msg
-        if msg is None or not msg.record:
-            return
-        done = False
-        with self.msg_lock:
-            if not msg.whole or msg.closed:
-                return
-            try:
-                if not line.whole or line.gen != self.gen:
-                    raise OSError("sentence cut short")
-                part = pc.part_path(msg.id, self.base)
-                if msg.part is None:
-                    part.parent.mkdir(parents=True, exist_ok=True)
-                    msg.part = open(part, "wb")
-                msg.part.write(bytes(line.raw))
-                msg.rendered += 1
-                if msg.rendered == msg.n:
-                    msg.part.close()
-                    msg.part = None
-                    os.replace(part, pc.pcm_path(msg.id, self.base))
-                    msg.cached = done = True
-            except OSError as e:
-                if line.whole:
-                    log("audio cache write failed:", e)
-                msg.whole = False
-                if msg.part is not None:
-                    msg.part.close()
-                    msg.part = None
-        if done:
-            pc.prune_cache(self.base)
 
     def _line_done(self, line: Line):
         """A sentence finished playing (or was skipped after an engine error)."""
@@ -739,11 +465,8 @@ class Mouth:
         with self.msg_lock:
             msg.played += 1
             last = msg.played >= msg.n
-            status = pc.ST_NOT_SPOKEN_FAILED if msg.failed >= msg.n else pc.ST_SPOKEN
+            status = lc.ST_NOT_SPOKEN_FAILED if msg.failed >= msg.n else lc.ST_SPOKEN
         if last:
-            end = getattr(line.sink, "end", None)
-            if end is not None:
-                end(msg.id)
             if self.stream_msg is msg:
                 self.stream_msg = None
             self._close(msg, status)
@@ -764,8 +487,6 @@ class Mouth:
                 x = x.reshape(-1, ch).mean(axis=1).astype(np.int16)
             x = x.astype(np.float32) / 32768.0
             rate = line.sink.ref_rate
-            line.raw = bytearray(_i16(x if sr == pc.TTS_RATE else soxr.resample(x, sr, pc.TTS_RATE)))
-            line.whole = True
             return (np.clip(x if sr == rate else soxr.resample(x, sr, rate), -1, 1) * 32767).astype(np.int16)
         except Exception as e:
             log("tts failed:", e)
@@ -786,7 +507,6 @@ class Mouth:
                 sr = int(r.headers.get("X-Sample-Rate") or 24000)
                 rate = line.sink.ref_rate
                 rs = None if sr == rate else soxr.ResampleStream(sr, rate, 1, dtype="float32")
-                tee = None if sr == pc.TTS_RATE else soxr.ResampleStream(sr, pc.TTS_RATE, 1, dtype="float32")
                 odd = b""
                 for b in r.iter_content(chunk_size=None):
                     if line.gen != self.gen:
@@ -797,22 +517,16 @@ class Mouth:
                         continue
                     x = np.frombuffer(b, dtype="<i2").astype(np.float32) / 32768.0
                     line.add(x if rs is None else rs.resample_chunk(x))
-                    line.raw += b if tee is None else _i16(tee.resample_chunk(x))
                     if not queued and len(line.pcm):
                         self.rendered.put(line)
                         queued = True
                 end = np.zeros(0, dtype=np.float32)
                 if rs is not None:
                     line.add(rs.resample_chunk(end, last=True))
-                if tee is not None:
-                    line.raw += _i16(tee.resample_chunk(end, last=True))
-                line.whole = True
                 log(f"tts first audio {r.headers.get('X-First-Audio', '?')}s: {line.text[:40]!r}")
         except Exception as e:
             log("tts stream failed:", e)
         finally:
-            if queued or line.whole or line.gen != self.gen:
-                self._cache_line(line)        # before done: the play loop may finish right after
             line.done = True
         return queued
 
@@ -828,7 +542,6 @@ class Mouth:
             pcm = self._render(line)
             if gen != self.gen:
                 continue
-            self._cache_line(line)
             if pcm is not None:
                 line.pcm, line.done = pcm, True
                 self.rendered.put(line)
@@ -845,12 +558,12 @@ class Mouth:
         back, self.hist = self.hist[len(self.hist) - k:], self.hist[:len(self.hist) - k]
         return back
 
-    def _hold_for_user(self, line: Line, sink):
+    def _hold_for_user(self, line: Line):
         """Wait before a message's first sentence while the user is talking into the Mac mic, up
-        to HOLD_MAX_S (then that segment holds no more lines). Not for the phone, for later
+        to HOLD_MAX_S (then that segment holds no more lines). Not for later
         sentences of a message already playing, or for the resume nudge. A stop ends the wait."""
         voice = self.voice
-        if (voice is None or sink is not self.sink or line.msg is None or self.stream_msg is line.msg
+        if (voice is None or line.msg is None or self.stream_msg is line.msg
                 or not voice.holds()):
             return
         t0 = self.clock()
@@ -877,14 +590,11 @@ class Mouth:
                 continue
             sink = line.sink or self.sink
             rate = sink.ref_rate
-            self._hold_for_user(line, sink)
+            self._hold_for_user(line)
             if line.gen != self.gen:
                 continue
             self.cur_text, self.cur_sink = line.text, sink
             if line.msg is not None and self.stream_msg is not line.msg:
-                begin = getattr(sink, "begin", None)
-                if begin is not None:
-                    begin(line.msg.id)                # the phone's audio_start
                 self.stream_msg = line.msg
             step = int(rate * 0.02)                       # 20 ms writes
             hist_n = int(rate * (LEAD_S + REWIND_S + 0.25))
@@ -955,37 +665,10 @@ class Barge:
         return None
 
 
-def phone_speech(pcm: bytes, vad) -> tuple:
-    """Gate one phone press with the VAD. Returns (audio, speech_s): the float32 audio
-    trimmed to the speech (with the usual pre-roll and a short tail) and the seconds of
-    speech in it. Same hysteresis as the mic path. The caller owns the VAD (reset here)."""
-    x = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype="<i2").astype(np.float32) / 32768.0
-    if len(x) % FRAME:
-        x = np.concatenate([x, np.zeros(FRAME - len(x) % FRAME, dtype=np.float32)])
-    vad.reset()
-    first = last = None
-    in_speech, speech_frames = False, 0
-    for i in range(len(x) // FRAME):
-        p = vad(x[i * FRAME:(i + 1) * FRAME])
-        if not in_speech:
-            if p >= START_P:
-                in_speech, first, last = True, i, i
-        elif p >= END_P:
-            speech_frames += 1
-            last = i
-    if first is None:
-        return np.zeros(0, dtype=np.float32), 0.0
-    lo = max(0, first - int(PRE_ROLL_S * SR / FRAME)) * FRAME
-    hi = min(len(x) // FRAME, last + 1 + int(CHECK_AFTER_S * SR / FRAME)) * FRAME
-    return x[lo:hi], speech_frames * FRAME / SR
-
-
 class Control(BaseHTTPRequestHandler):
     mouth: Mouth = None
     audio: Audio = None
     voice: UserVoice = None
-    vad = None                          # the phone path's own Silero (made on first press)
-    vad_lock = threading.Lock()
 
     def log_message(self, *a):
         pass
@@ -1012,134 +695,47 @@ class Control(BaseHTTPRequestHandler):
         if self.path == "/state":
             v = self.voice
             voice = None if v is None else (v.open, v.since if v.open else None)
-            routing = None if ROUTER is None else (ROUTER.effective(), ROUTER.away_on(), ROUTER.phone_connected())
-            self._send(pc.state_response(self.mouth.speaking, self.mouth.lines.qsize(), paused(),
-                                         self.audio.state, voice, routing))
+            self._send(lc.state_response(self.mouth.speaking, self.mouth.lines.qsize(), paused(),
+                                         self.audio.state, voice))
         else:
             self._send({"error": "not found"}, 404)
 
-    def _handle_inject(self):
-        """POST /inject?interrupt=0|1: a phone press. Body is raw 16 kHz int16 PCM with an
-        X-Phone-Turn-Id header; reply is {ok, text, dropped} (shape in phone_contracts.py).
-        The VAD gates it like a mic turn, then it becomes a channel "phone" turn."""
-        url = urlsplit(self.path)
-        interrupt = parse_qs(url.query).get("interrupt", ["0"])[0] == "1"
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > int(MAX_TURN_S * SR) * 2 + 65536:
-            self._send({"error": "too long"}, 413)
-            return
-        pcm = self.rfile.read(n)
-        turn_id = self.headers.get("X-Phone-Turn-Id") or ""
-
-        def reply(ok=False, text="", dropped=None):
-            self._send({"ok": ok, "text": text, "dropped": dropped})
-
-        if paused():
-            reply(dropped="paused")
-            return
-        try:
-            engine = requests.get(f"{ENGINE}/health", timeout=1).json().get("state", "ready")
-        except Exception:
-            engine = "ready"            # it won't say: let transcribe report what's wrong
-        if self.audio.state == "starting" or engine in ("loading", "downloading"):
-            reply(dropped="loading")
-            return
-        with self.vad_lock:
-            if self.vad is None:
-                Control.vad = Vad(VAD_MODEL)
-            audio_, speech_s = phone_speech(pcm, self.vad)
-        if speech_s < MIN_SPEECH_S:
-            log(f"phone press dropped: {speech_s:.2f}s of speech")
-            reply(dropped="too_short")
-            return
-        # Pressing while Claude talks: stop it (the same call the mic's barge-in commits with).
-        interrupted = bool(self.mouth.speaking or interrupt)
-        if interrupted:
-            self.mouth.stop()
-        text = transcribe(audio_)
-        if paused():
-            reply(dropped="paused")
-            return
-        if not text:
-            reply(dropped="too_short")
-            return
-        emit({"type": "turn", "channel": "phone", "text": text, "is_final": True,
-              "is_turn_end": True, "wall_clock": time.time(), "aec": False,
-              "interrupted_agent": interrupted, "dur_s": round(len(audio_) / SR, 2),
-              "turn_id": turn_id})
-        log(f"phone turn ({len(audio_)/SR:.1f}s{', barge-in' if interrupted else ''}): {text}")
-        reply(ok=True, text=text)
-
     def do_POST(self):
         if not self._local():
-            return
-        if self.path.split("?", 1)[0] == "/inject":     # raw PCM body, so before the JSON parse
-            if ROUTER is not None:
-                ROUTER.phone_activity("end")            # the press is over; its turn may follow
-            self._handle_inject()
             return
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         if self.path == "/say":
             if paused():
-                self._send(pc.say_refused(pc.SAY_PAUSED))
+                self._send(lc.say_refused(lc.SAY_PAUSED))
                 return
-            sink, route = ROUTER.pick_sink() if ROUTER is not None else (self.audio, pc.ROUTE_MAC)
-            if sink is None:                            # Away mode with no phone connected
-                self._send(pc.say_refused(pc.SAY_AWAY))
-                return
-            if sink is self.audio and not self.audio.up:
-                self._send(pc.say_refused(pc.SAY_LOADING))
+            if not self.audio.up:
+                self._send(lc.say_refused(lc.SAY_LOADING))
                 return
             msg_id = body.get("msg_id")
             try:
-                msg_id = pc.check_id(msg_id) if msg_id is not None else None
-            except pc.ContractError:
+                msg_id = lc.check_id(msg_id) if msg_id is not None else None
+            except lc.ContractError:
                 msg_id = None
-            self.mouth.say(body.get("text", ""), msg_id=msg_id, sink=sink, meta=body.get("meta"))
-            self._send(pc.say_queued(self.mouth.lines.qsize(), route))
+            self.mouth.say(body.get("text", ""), msg_id=msg_id, meta=body.get("meta"))
+            self._send(lc.say_queued(self.mouth.lines.qsize()))
         elif self.path == "/stop":
-            # Only the phone bridge calls /stop: at the start of every press, or from the
-            # page's Stop button. Either way the user is at the phone right now.
-            if ROUTER is not None:
-                ROUTER.phone_activity(None if pc.stop_is_button(body) else "start")
-            self._send(pc.stop_response(self.mouth.stop()))
+            self._send(lc.stop_response(self.mouth.stop()))
         else:
             self._send({"error": "not found"}, 404)
 
 
-def mac_audio_released(router=None):
-    """Why the Mac's audio should be closed right now: "paused", "away" or None."""
-    if paused():
-        return "paused"
-    if router is not None and router.mac_released():
-        return "away"
-    return None
-
-
-def hold_released(audio, mouth, router=None, alive=parent_alive) -> bool:
-    """Close larmor_audio while voice is paused, or while Away mode sends replies to the
-    phone (unless keep_mac_mic), so no mic or speaker unit is held, then wait. Pause also
-    stops talking; Away only stops a line playing on the Mac, since replies keep going to
-    the phone. Reopens the audio once both are over. False if our parent went away."""
-    why = mac_audio_released(router)
-    if why is None:
+def hold_released(audio, mouth, alive=parent_alive) -> bool:
+    """While voice is paused: stop talking, close larmor_audio so no mic or speaker unit is
+    held, then wait. Reopens the audio once the pause is over. False if our parent went away."""
+    if not paused():
         return True
-    if why == "paused" or (mouth.cur_sink is audio and mouth.playing):
-        mouth.stop()
-    audio.stop(why)
-    log("paused by the user: microphone released, playback stopped" if why == "paused"
-        else "away: Mac microphone and speaker released, replies go to the phone")
+    mouth.stop()
+    audio.stop("paused")
+    log("paused by the user: microphone released, playback stopped")
     last = time.time()
-    while why:
+    while paused():
         time.sleep(0.04)
-        now = mac_audio_released(router)
-        if now == "paused" and why != "paused":
-            mouth.stop()                # pause on top of Away: nothing is spoken anywhere
-            log("paused by the user while away")
-        if now and now != why:
-            audio.state = now
-        why = now
         if time.time() - last > 2:
             last = time.time()
             if not alive():
@@ -1160,28 +756,22 @@ def hold_released(audio, mouth, router=None, alive=parent_alive) -> bool:
 
 
 def main():
-    global ROUTER
     try:
-        requests.post(f"{ENGINE}/warm", timeout=2)   
+        requests.post(f"{ENGINE}/warm", timeout=2)
     except Exception:
         pass
     audio = Audio()
-    cfg = pc.load_config(BASE)
-    phone = PhoneSink(f"ws://{pc.SINK_HOST}:{int(cfg['sink_port'])}{pc.SINK_PATH}")
-    router = Router(audio, phone, BASE)
-    phone.on_activity = router.phone_activity
-    if not mac_audio_released(router):
+    if not paused():
         audio.start()
     voice = UserVoice()
     mouth = Mouth(audio, BASE, voice)
     Control.mouth, Control.audio, Control.voice = mouth, audio, voice
-    ROUTER = router
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Control)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     INFO.parent.mkdir(exist_ok=True)
     INFO.write_text(json.dumps({"port": srv.server_address[1], "pid": os.getpid()}))
     log(f"up: mic {audio.mic_rate} Hz, speaker {audio.ref_rate} Hz, control :{srv.server_address[1]}"
-        + ("" if audio.up else f" ({mac_audio_released(router)}: mic not opened)"))
+        + ("" if audio.up else " (paused: mic not opened)"))
 
     vad, turn = Vad(VAD_MODEL), SmartTurn()
     pre, pre_n = [], int(PRE_ROLL_S * SR / FRAME)
@@ -1192,15 +782,11 @@ def main():
     fs = FRAME / SR
     buf = np.zeros(0, dtype=np.float32)
     last_check = time.time()
-    t_speech = 0.0                     # wall time the current speech began
     barge = Barge()
 
     def emit_turn(text, audio_, wall_end, interrupted):
         """True when the turn went out."""
         if text and not paused():
-            if not router.mic_turn_ok(t_speech):     # the user talking into the phone, or its speaker
-                log(f"Mac-mic turn dropped, the phone was active: {text[:60]!r}")
-                return False
             voice.release()                          # a reply to this turn must not wait on the segment
             emit({"type": "turn", "channel": "mic", "text": text, "is_final": True,
                   "is_turn_end": True, "wall_clock": wall_end, "aec": True,
@@ -1238,8 +824,8 @@ def main():
 
     try:
         while True:
-            if mac_audio_released(router):
-                if not hold_released(audio, mouth, router):
+            if paused():
+                if not hold_released(audio, mouth):
                     return
                 in_speech, speech, pre, buf = False, [], [], np.zeros(0, dtype=np.float32)
                 held = barged = False
@@ -1253,7 +839,7 @@ def main():
                     if not parent_alive():
                         log("parent gone, exiting")
                         return
-                if mac_audio_released(router):        # release the mic; hold above
+                if paused():                          # release the mic; hold above
                     break
                 buf = np.concatenate([buf, chunk])
                 while len(buf) >= FRAME:
@@ -1267,7 +853,6 @@ def main():
                         if held:                      # safety: never stay paused with no speech
                             let_go("no speech")
                         if p >= START_P:
-                            t_speech = time.time()
                             in_speech, speech, pre = True, list(pre), []
                             silent_s, Larmor_s, next_check, barged = 0.0, 0.0, CHECK_AFTER_S, False
                             probe = None
@@ -1280,10 +865,8 @@ def main():
                     else:
                         silent_s += fs
                     # barge-in, stage 1: their voice while a reply is audible -> pause (Barge).
-                    # Not while the reply plays on the phone: VPIO can't cancel that echo.
                     barge.count(p >= END_P, mouth.sounding, mouth.speaking, held)
-                    can_barge = (not barged and not held and mouth.speaking and not mouth.holding
-                                 and mouth.cur_sink is audio and router.mic_barge_in_ok())
+                    can_barge = not barged and not held and mouth.speaking and not mouth.holding
                     why = barge.step(can_barge)
                     if why:
                         held = True

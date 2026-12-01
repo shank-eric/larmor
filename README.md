@@ -99,18 +99,8 @@ cd native && cp larmor_audio.swift main.swift && swiftc -O main.swift mic_arbite
 ## Python
 
 Larmor runs on one Python, Python 3.14, in `.venv-app` next to the code. The MCP server,
-the ear, the engine, the menu bar and the phone bridge all use it. The installer pins the
-exact patch (`PYTHON_VERSION` in `install.sh`), because the macOS firewall remembers an
-app by its path and uv installs each patch at a new path. An unplanned upgrade would
-quietly stop the phone from connecting.
-
-By default that Python is uv's own build. Its signature is ad hoc, which is fine on most
-Macs: the first time the phone bridge starts, macOS asks whether Python may accept
-incoming connections, and you click Allow. When the firewall blocks it and you can't
-change that (an organization's MDM profile manages the firewall), the installer uses
-[python.org's Python 3.14](https://www.python.org/downloads/macos/) instead, which is
-signed and gets through. Install it, then run `./install.sh` again. The menu bar runs
-the same check before it starts the phone bridge, and says what to do if it's blocked.
+the ear, the engine and the menu bar all use it. The installer pins the exact patch
+(`PYTHON_VERSION` in `install.sh`), so an unplanned upgrade can't change it under you.
 
 To upgrade on purpose:
 
@@ -119,7 +109,6 @@ To upgrade on purpose:
 2. Rebuild: `LARMOR_REBUILD_VENV=1 ./install.sh --no-agents`. The old venv is kept as
    `.venv-app.old` until the next rebuild.
 3. Restart the menu bar, then restart voice in your agent.
-4. If you use the phone and you're on uv's Python, allow the new Python when macOS asks.
 
 ## Uninstall
 

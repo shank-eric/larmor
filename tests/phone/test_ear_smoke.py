@@ -1,11 +1,11 @@
 """Smoke tests for larmor_ear.main().
 
-On 10/22 main() crashed at start because a local `pc` shadowed `import phone_contracts as pc`,
+On 10/22 main() crashed at start because a local `pc` shadowed the contracts module's alias,
 and no unit test ran main(). MainRunTests runs the real main() against fakes: a mic that
 plays a short burst of "speech" and then ends, a VAD that scores loudness, a Smart Turn that
 always says done, and a canned transcript. No models load, no audio device opens, and every
 Larmor file lives in a temp dir. MainShadowingTests checks the symbol table as well.
-Larmor's Python 3.12.
+Larmor's Python.
 """
 import ast
 import json
@@ -26,11 +26,11 @@ try:
     import larmor_ear as ear
 except Exception as exc:  # noqa: BLE001
     ear = None
-    SKIP = "needs Larmor's Python 3.12: %s" % exc
+    SKIP = "needs Larmor's Python: %s" % exc
 else:
     SKIP = ""
 
-import phone_contracts as pc  # noqa: E402
+import larmor_common as lc  # noqa: E402
 
 TRANSCRIPT = "hello from the smoke test"
 CHUNK_FRAMES = 4                        # mic chunks of 4 VAD frames (128 ms)
@@ -63,12 +63,12 @@ class MainShadowingTests(unittest.TestCase):
     def test_main_has_no_local_that_shadows_a_module_alias_it_uses(self):
         """A local that has the name of an imported module alias makes the name local for the
         whole function, so `alias.attr` in main() raises UnboundLocalError at start. main() still
-        has a local `pc` (the Smart Turn probability), which is fine only while main() reads the
-        module through its full name, `phone_contracts`, as it does since 17e95d0."""
+        must keep any local from taking the name of the contracts alias, `lc`, which it reads through
+        its module attributes."""
         text = SOURCE.read_text()
         top = symtable.symtable(text, str(SOURCE), "exec")
         aliases = {s.get_name() for s in top.get_symbols() if s.is_imported()}
-        self.assertIn("pc", aliases)           # the alias that bit us
+        self.assertIn("lc", aliases)           # the contracts alias
         main_table = function_table(top, "main")
         local_aliases = {s.get_name() for s in main_table.get_symbols()
                          if s.get_name() in aliases and s.is_local()}
@@ -141,20 +141,6 @@ class AlwaysDoneTurn:
         return 0.99
 
 
-class FakePhoneSink:
-    def __init__(self, url, on_activity=None, retry_s=2.0):
-        self.url = url
-        self.on_activity = on_activity
-        self.connected = False
-        self.ref_rate = pc.TTS_RATE
-
-    def play(self, pcm):
-        pass
-
-    def flush(self):
-        pass
-
-
 class FakeMouth:
     """Mouth's surface for main()'s barge-in. The mic fake sets speaking and sounding; pause,
     resume and stop are recorded with the mic chunk being heard at the time."""
@@ -186,8 +172,8 @@ class MainRunTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        names = ("Audio", "Vad", "SmartTurn", "PhoneSink", "transcribe", "ThreadingHTTPServer",
-                 "ENGINE", "OUT", "INFO", "PAUSED", "BASE", "ROUTER", "Mouth")
+        names = ("Audio", "Vad", "SmartTurn", "transcribe", "ThreadingHTTPServer",
+                 "ENGINE", "OUT", "INFO", "PAUSED", "BASE", "Mouth")
         saved = {name: getattr(ear, name) for name in names}
         saved_control = (ear.Control.mouth, ear.Control.audio)
         self.addCleanup(self._restore, saved, saved_control)
@@ -203,7 +189,6 @@ class MainRunTests(unittest.TestCase):
         ear.Audio = lambda: self.audio
         ear.Vad = LoudnessVad
         ear.SmartTurn = AlwaysDoneTurn
-        ear.PhoneSink = FakePhoneSink
         ear.transcribe = lambda audio: TRANSCRIPT
         ear.ThreadingHTTPServer = tracked_server
         ear.ENGINE = "http://127.0.0.1:9"       # /warm fails quietly, as with no engine
@@ -242,7 +227,7 @@ class MainRunTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def turns(self):
-        return pc.read_jsonl(ear.OUT)
+        return lc.read_jsonl(ear.OUT)
 
     def test_main_hears_a_turn_and_exits_when_the_mic_ends(self):
         thread, errors = self.start_main()
@@ -252,7 +237,6 @@ class MainRunTests(unittest.TestCase):
         self.assertEqual(self.audio.starts, 1)
         self.assertTrue(self.audio.closed)
         self.assertFalse(ear.INFO.exists(), "main() removes ear.json on the way out")
-        self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
 
     def test_a_leftover_gate_file_changes_nothing(self):
         """The speaker gate is gone, but a user may still have its files and env. Two seconds of loud
@@ -316,22 +300,6 @@ class MainRunTests(unittest.TestCase):
         self.assertGreaterEqual(paused_at, audible_at, "paused before the reply made a sound")
         self.assertGreaterEqual(stopped_at, audible_at + 7, "0.9 s of voice heard over the reply")
 
-    def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
-        pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))
-        thread, errors = self.start_main()
-        deadline = time.time() + 5
-        while not ear.INFO.exists() and time.time() < deadline:
-            time.sleep(0.02)
-        info = json.loads(ear.INFO.read_text())
-        self.assertGreater(info["port"], 0)
-        time.sleep(0.2)
-        self.assertEqual(self.audio.starts, 0, "Away mode keeps the Mac mic closed")
-        self.assertEqual(pc.read_route(self.base), pc.ROUTE_PHONE)
-        pc.away_path(self.base).unlink()        # "I'm back"
-        self.finish(thread, errors)
-        self.assertEqual(self.audio.starts, 1)
-        self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
-        self.assertEqual([t["text"] for t in self.turns()], [TRANSCRIPT])
 
 
 if __name__ == "__main__":

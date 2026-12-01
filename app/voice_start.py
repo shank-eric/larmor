@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import phone_contracts as pc  # noqa: E402
+import larmor_common as lc  # noqa: E402
 
 LINE = "/larmor"
 TITLE = "Start voice"
@@ -224,7 +224,7 @@ def set_paused(paused: bool, base: Optional[Path] = None, by: str = "menu_resume
     home_dir = base or home()
     flag = home_dir / "paused"
     if not paused:
-        pc.clear_pause(home_dir, by)
+        lc.clear_pause(home_dir, by)
         return ""
     if not voice_state(home_dir)["on"]:
         return "Voice isn't on"
@@ -282,7 +282,7 @@ def stop_voice(base: Optional[Path] = None, now: Optional[float] = None, command
         if _ear_pid(home_dir) is None:
             break
         sleep(0.1)
-    pc.clear_pause(home_dir, "menu_stop")
+    lc.clear_pause(home_dir, "menu_stop")
     return ""
 
 

@@ -131,40 +131,10 @@ install_uv() {
 }
 
 # ── python ────────────────────────────────────────────────────────────────────
-# One Python for all of Larmor (MCP server, ear, engine, menu bar, phone bridge), pinned to
-# the patch. The macOS firewall remembers an app by its exact path, and uv puts each patch
-# at a new path, so an unplanned upgrade would silently cut the phone off. Upgrading on
-# purpose is in the README ("Python").
-#
-# uv's own build is the default. Its Python is ad-hoc signed, which is fine unless the
-# firewall blocks it: a "Block" entry, or a firewall managed by an MDM profile, where only
-# signed apps get through and nobody can click Allow. Then Larmor uses python.org's
-# installer build of the same minor version, which is signed, if it's installed. These
-# checks only read; nothing here changes a setting or asks for a password.
+# One Python for all of Larmor (MCP server, ear, engine, menu bar), pinned to the patch so
+# uv's path doesn't drift under an unplanned upgrade. Upgrading on purpose is in the README
+# ("Python"). uv's own build is the default; LARMOR_PYTHON overrides it.
 PYTHON_VERSION="3.14.8"
-PYTHON_ORG="${LARMOR_PYTHON_ORG:-/Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14}"
-PYTHON_ORG_URL="https://www.python.org/downloads/macos/"
-FW_TOOL="${LARMOR_FW_TOOL:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
-FW_PROFILE="${LARMOR_FW_PROFILE:-/Library/Managed Preferences/com.apple.security.firewall.plist}"
-
-fw_entry() {  # the firewall's entry for one path: allow, block or none
-  { "$FW_TOOL" --listapps 2>/dev/null || true; } | awk -v want="$1" '
-    found { state = ($0 ~ /Allow incoming/) ? "allow" : (($0 ~ /Block incoming/) ? "block" : ""); exit }
-    { line = $0; sub(/^[ \t]*[0-9]+[ \t]*:[ \t]*/, "", line); sub(/[ \t]+$/, "", line)
-      if (line == want) { found = 1 } }
-    END { print (state == "" ? "none" : state) }'
-}
-
-fw_needs_signed() {  # true when uv's Python ($1) can't take incoming connections
-  if "$FW_TOOL" --getglobalstate 2>/dev/null | grep -q "State = 0"; then
-    return 1
-  fi
-  case "$(fw_entry "$1")" in
-    allow) return 1 ;;
-    block) return 0 ;;
-  esac
-  [ -e "$FW_PROFILE" ]
-}
 
 install_python() {
   uv python install -q "$PYTHON_VERSION"
@@ -173,24 +143,13 @@ install_python() {
 # pick_python: sets VENV_PYTHON (the interpreter .venv-app is built on) and PYTHON_NOTE
 # (one line for the user, or empty). Runs in the main shell, not in a step.
 pick_python() {
-  local uv_python
   PYTHON_NOTE=""
   if [ -n "${LARMOR_PYTHON:-}" ]; then
     VENV_PYTHON="$LARMOR_PYTHON"
     PYTHON_NOTE="Python from LARMOR_PYTHON: $VENV_PYTHON"
     return
   fi
-  uv_python="$(realpath "$(uv python find --managed-python "$PYTHON_VERSION")")"
-  VENV_PYTHON="$uv_python"
-  if ! fw_needs_signed "$uv_python"; then
-    return
-  fi
-  if [ -x "$PYTHON_ORG" ] && "$PYTHON_ORG" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 14))'; then
-    VENV_PYTHON="$PYTHON_ORG"
-    PYTHON_NOTE="Using python.org's Python 3.14: this Mac's firewall won't let uv's Python take the phone's connections"
-    return
-  fi
-  PYTHON_NOTE="This Mac's firewall won't let uv's Python take connections from a phone. Everything else works. For the phone, install Python 3.14 from $PYTHON_ORG_URL (it's signed), then run ./install.sh again"
+  VENV_PYTHON="$(realpath "$(uv python find --managed-python "$PYTHON_VERSION")")"
 }
 
 venv_python() {  # the real interpreter an existing .venv-app runs on, or nothing

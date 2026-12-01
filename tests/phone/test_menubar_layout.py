@@ -41,16 +41,8 @@ class MenuLayoutTests(unittest.TestCase):
         self.assertEqual(titles, [
             "Starting engine…",
             "---", "Start voice in last session", "Start voice", "Pause voice", "Stop voice", "Stop engine",
-            "---", "Phone",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
-        ])
-        phone = app.menu["Phone"]
-        subtitles = ["---" if type(item).__name__ == "SeparatorMenuItem" else item.title
-                     for item in phone.values()]
-        self.assertEqual(subtitles, [
-            "No phone paired", "Pair phone…", "Forget phones…",
-            "---", "Away: off", "Turn on phone mode", "Stop phone bridge",
         ])
 
 
@@ -115,14 +107,6 @@ class MenuLayoutTests(unittest.TestCase):
         while app.firing and time.time() < end:
             time.sleep(0.01)
         self.assertEqual((posted, app.notices), ([], [("Voice didn't start", "iTerm isn't running")]))
-
-    def test_stop_phone_bridge_is_hidden_until_the_bridge_runs(self):
-        app = self.make_app()
-        app.hide(app.bridge_item, True)
-        self.assertTrue(app.bridge_item._menuitem.isHidden())
-        app.hide(app.bridge_item, False)
-        self.assertFalse(app.bridge_item._menuitem.isHidden())
-        self.assertEqual(app.bridge_item.title, "Stop phone bridge")
 
     def test_stop_voice_runs_off_the_menu_thread_and_latches(self):
         app = self.make_app()

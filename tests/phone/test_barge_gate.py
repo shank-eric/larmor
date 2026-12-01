@@ -1,8 +1,8 @@
 """Barge-in after the 10/28 TV test: voice counts only from when a reply is audible, and BARGE_IN_S
 of it pauses playback.
 
-ear.Barge runs on synthetic frames, Mouth.sounding on a fake sink. Larmor's Python 3.12 only (numpy
-and onnxruntime); under Apple's 3.9 these tests skip.
+ear.Barge runs on synthetic frames, Mouth.sounding on a fake sink. Larmor's Python only (numpy
+and onnxruntime); elsewhere these tests skip.
 """
 import math
 import sys
@@ -18,7 +18,7 @@ try:
     import larmor_ear as ear
 except Exception as exc:  # noqa: BLE001
     ear = None
-    SKIP = "needs Larmor's Python 3.12: %s" % exc
+    SKIP = "needs Larmor's Python: %s" % exc
 else:
     SKIP = ""
 

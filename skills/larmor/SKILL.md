@@ -61,10 +61,9 @@ rule tells other sessions to message. Peers only pick the rule up when they star
 
 Order per turn: **speak(), then print the exact spoken line as the first text line, then any detail
 that can't be spoken (ids, paths, a short table), then listen().** Audio starts first. No 🗣
-prefix, no paraphrase, no wall of text, no summary of what you just said. Eric: "what you print to
-the screen for Larmor on the phone seems to be more useful and more accurate than what you print to
-the console session," and the phone shows each `speak()` line word for word. Keep detail to a line
-or two.
+prefix, no paraphrase, no wall of text, no summary of what you just said. The board's voice panel
+shows each `speak()` line word for word, so the line you print first should match it. Keep detail to
+a line or two.
 
 Tables and lists: mid-turn text doesn't reliably show in voice mode and a markdown file in TextEdit
 "looks terrible". Write a small dark-mode-aware HTML page with a plain table in the session
@@ -162,24 +161,6 @@ ending the turn, start one background wait with `Bash(run_in_background: true)` 
 `while [ -f ~/.larmor/paused ]; do sleep 1; done; echo resumed`. Its completion re-invokes you: call
 `start_voice()`, then **print** "I'm back" and `listen()`. Never speak it. Start only one wait per
 pause, and none if voice was ended with `end_voice()`.
-
-## When the user steps away with their phone
-
-With a paired phone (Larmor's phone bridge), the conversation can follow him out of the room. When
-he says he's stepping away ("I'm heading downstairs, talk to me on my phone"), speak the
-one-line confirmation first (it plays on the Mac), then call `set_away(true)`, which waits for
-that line to finish before it switches. Any
-walking-away phrase counts, even "I'm walking away, I'll be right back." From then on every
-`speak()` line goes to the phone. If the phone page isn't open, `speak()` says so: the line is
-saved and he gets a notification, so carry on.
-
-**Only the user saying they're back ends away mode while voice runs** ("I'm back", "back at my desk",
-"I'm home"): call `set_away(false)`, then speak a short welcome back, which plays on the Mac. Don't
-end it just because a turn arrived. Ending voice (`end_voice` or the auto-off) also ends it, so the
-next session starts on the Mac. The Mac's mic still hears the room (the TV, other people). If a turn while
-away doesn't fit the conversation, treat it as the room: don't answer, just `listen()` again.
-The phone has its own "I'm back" button. If he uses it nothing tells you, and your next lines
-simply play on the Mac.
 
 ## Interruptions
 

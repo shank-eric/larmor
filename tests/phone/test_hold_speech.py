@@ -1,9 +1,9 @@
 """Hold a queued line while the user is talking (card bl_mvsp68y1aa9df7).
 
 Mouth with a fake sink and engine: a line queued while a Mac-mic segment is open waits, the cap
-releases it, a line queued in silence plays at once, and the phone is never held. UserVoice and
-/state. Then main() with a fake mic: any voice holds until its segment closes. Larmor's Python 3.12
-only (numpy); under Apple's 3.9 these tests skip.
+releases it, and a line queued in silence plays at once. UserVoice and
+/state. Then main() with a fake mic: any voice holds until its segment closes. Larmor's Python
+only (numpy); elsewhere these tests skip.
 """
 import sys
 import tempfile
@@ -24,13 +24,13 @@ try:
     import test_ear_smoke as smoke
 except Exception as exc:  # noqa: BLE001
     ear = replies = smoke = None
-    SKIP = "needs Larmor's Python 3.12: %s" % exc
+    SKIP = "needs Larmor's Python: %s" % exc
 else:
     SKIP = ""
 
 if ear is not None:
     from fake_engine import FakeEngine, ThreadedEngine
-    import phone_contracts as pc
+    import larmor_common as lc
 
 
 @unittest.skipIf(ear is None, SKIP)
@@ -76,7 +76,7 @@ class HoldTests(replies.Base if replies is not None else unittest.TestCase):
 
     def finished(self, msg_id):
         self.wait(lambda: not self.mouth.speaking and self.status(msg_id)
-                  and self.status(msg_id)["status"] != pc.ST_QUEUED)
+                  and self.status(msg_id)["status"] != lc.ST_QUEUED)
 
     def test_a_line_queued_mid_segment_waits_then_plays(self):
         self.voice.set(True)
@@ -138,13 +138,6 @@ class HoldTests(replies.Base if replies is not None else unittest.TestCase):
         self.finished("m1")
         self.assertIn("turn emitted", self.held_logs()[0])
 
-    def test_the_phone_is_not_held(self):
-        phone = replies.FakePhone()
-        self.voice.set(True)
-        self.mouth.say("One here.", msg_id="m1", sink=phone)
-        self.wait(lambda: phone.samples() > 0, 5.0)
-        self.assertEqual(self.held_logs(), [])
-
     def test_later_sentences_of_a_playing_message_are_not_held(self):
         self.mouth.say("One here. Two here.", msg_id="m1")
         self.wait(lambda: self.sink.samples() > 0, 5.0)
@@ -162,10 +155,9 @@ class HoldTests(replies.Base if replies is not None else unittest.TestCase):
         self.voice.set(False)
         time.sleep(0.3)
         self.assertEqual(self.sink.samples(), 0)
-        self.assertEqual(self.status("m1")["status"], pc.ST_CUT_OFF)
+        self.assertEqual(self.status("m1")["status"], lc.ST_CUT_OFF)
 
     def test_state_shows_user_speaking(self):
-        ear.ROUTER = None
         ear.Control.mouth, ear.Control.audio, ear.Control.voice = self.mouth, replies.FakeAudio(), self.voice
         srv = ThreadingHTTPServer(("127.0.0.1", 0), ear.Control)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -198,12 +190,12 @@ class MainHoldTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        names = ("Audio", "Vad", "SmartTurn", "PhoneSink", "transcribe", "ThreadingHTTPServer", "ENGINE",
-                 "OUT", "INFO", "PAUSED", "BASE", "ROUTER", "UserVoice")
+        names = ("Audio", "Vad", "SmartTurn", "transcribe", "ThreadingHTTPServer", "ENGINE",
+                 "OUT", "INFO", "PAUSED", "BASE", "UserVoice")
         self.saved = {name: getattr(ear, name) for name in names}
         self.saved_control = (ear.Control.mouth, ear.Control.audio, ear.Control.voice)
         self.addCleanup(self._restore)
-        ear.Vad, ear.SmartTurn, ear.PhoneSink = smoke.LoudnessVad, smoke.AlwaysDoneTurn, smoke.FakePhoneSink
+        ear.Vad, ear.SmartTurn = smoke.LoudnessVad, smoke.AlwaysDoneTurn
         ear.transcribe = lambda audio: smoke.TRANSCRIPT
         ear.ENGINE = "http://127.0.0.1:9"
         ear.OUT, ear.INFO, ear.PAUSED, ear.BASE = (self.base / "turns.jsonl", self.base / "ear.json",

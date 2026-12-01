@@ -1,18 +1,18 @@
-"""One-shot controls for the menu bar's voice and phone items, for the Once Upon board to shell
+"""One-shot controls for the menu bar's voice items, for the Once Upon board to shell
 out to. Run from the Larmor checkout with Larmor's own Python (the menu bar's .venv-app):
 
     .venv-app/bin/python app/voice_ctl.py <command>        (or: python -m app.voice_ctl <command>)
 
-Commands: status, pause, resume, stop, start [session id], phone-on, phone-off, bridge-stop,
+Commands: status, pause, resume, stop, start [session id],
 log [--since TS] [--limit N] [--session ID].
 
 Prints exactly one JSON line and exits 0 once it has printed it:
-    {"ok": bool, "why": str, "away": bool, "bridge": bool,
+    {"ok": bool, "why": str,
      "voice": {"on": bool, "paused": bool, "session_id": str|null,
                "since": float|null, "last_listen": float|null, "last_speak": float|null,
                "name": str|null,
                "last_voice": {"session_id": str, "cwd": str|null, "at": float|null}|null}}
-"ok" false carries the reason in "why" (not paired, firewall, voice isn't on, ...). The state
+"ok" false carries the reason in "why" (voice isn't on, ...). The state
 fields are read after the command ran. "session_id" is the voice session's id once its claim hook
 has recorded it, and null while voice is off or before then, so readers must handle null while on.
 "since", "last_listen" and "last_speak" are epoch seconds from the session file, each null when it
@@ -32,17 +32,10 @@ An unknown command or bad arguments exit 2 with usage and no JSON.
                    pause_cleared by voice_ctl_start). ok false with a reason when voice is already on,
                    the engine isn't ready, the session is gone or busy, or iTerm can't type. Takes up to
                    about 40 s in the worst case, normally a few seconds.
-  phone-on         phone mode on, then waits up to 10 s until the bridge is listening (ok false
-                   with a reason if it never binds). If the menu bar hasn't started one (no
-                   bridge process) after 2 s, it starts one itself, detached, left running like
-                   one started by hand. A bridge process still starting is never doubled.
-  phone-off        phone's "I'm back": replies move to the Mac
-  bridge-stop      phone mode off first if it is on, then the bridge stops; waits up to 3 s for
-                   it to be gone, so "bridge" is the real state afterwards
   log              what was said lately, as one line:
                        {"ok": bool, "why": str, "lines": [line, ...]}
-                   a line is {"kind": "spoken", "at", "text", "id", "session_id": str|null, "status",
-                   "complete"} (spoken.jsonl: the last record per id, every status) or
+                   a line is {"kind": "spoken", "at", "text", "id", "session_id": str|null, "status"}
+                   (spoken.jsonl: the last record per id, every status) or
                    {"kind": "turn", "at", "text", "channel", "id"} (turns.jsonl: final turns). "at" is
                    epoch seconds. A spoken line's "at" is when it was queued; its "status" can change later (queued,
                    then spoken or cut_off), so don't use --since as a cursor to pick up status changes.
@@ -55,7 +48,7 @@ An unknown command or bad arguments exit 2 with usage and no JSON.
                                     when it has no spoken line there). Applied before --limit.
                    Reads only the last 256 KiB of each file, so it never sees further back than that and
                    costs the same however large the files grow. A missing or unreadable file adds nothing
-                   and a bad line is skipped ("ok" stays true). It builds no bridge and probes nothing.
+                   and a bad line is skipped ("ok" stays true). It probes nothing.
                    An unexpected failure answers {"ok": false, "why": ..., "lines": []}.
 """
 import json
@@ -66,15 +59,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import away_menu  # noqa: E402
-import phone_contracts  # noqa: E402
-import voice_start  # noqa: E402
-from phone_bridge import PhoneBridge  # noqa: E402
+import voice_start  # noqa: E402  (first: it puts the repo root on sys.path)
+import larmor_common as lc  # noqa: E402
 
-COMMANDS = ("status", "pause", "resume", "stop", "start", "phone-on", "phone-off", "bridge-stop", "log")
-MENU_BAR_WAIT_S = 2.0       # phone-on: how long the menu bar gets to start the bridge itself
-BRIDGE_WAIT_S = 10.0
-BRIDGE_STOP_WAIT_S = 3.0
+COMMANDS = ("status", "pause", "resume", "stop", "start", "log")
 READY_WAIT_S = 8.0          # start: after clearing a leftover pause, how long the engine gets to reload
 LOG_TAIL_BYTES = 256 * 1024     # log: how much of the end of each jsonl file is read
 LOG_LIMIT_DEFAULT, LOG_LIMIT_MAX = 20, 200
@@ -88,21 +76,6 @@ def _wait(check, seconds, sleep=time.sleep) -> bool:
         if time.time() >= end:
             return False
         sleep(0.2)
-
-
-def phone_on(bridge, base=None, sleep=time.sleep) -> str:
-    """Phone mode on, then wait until the bridge is listening. The menu bar normally starts it
-    within about a second. A bridge process that exists but hasn't bound yet counts as started,
-    so a slow menu-bar start never gets a second bridge beside it."""
-    why = away_menu.start_away(base)
-    if why:
-        return why
-    began = time.time()
-    if not _wait(lambda: bridge.listening or bridge.starting, MENU_BAR_WAIT_S, sleep):
-        bridge.start(detach=True)               # nothing is ticking AwayAutostart
-    if not _wait(lambda: bridge.listening, max(0.0, BRIDGE_WAIT_S - (time.time() - began)), sleep):
-        return "Phone mode is on, but the phone bridge isn't listening (see ~/.larmor/phone.log)"
-    return ""
 
 
 def start(session_id=None, base=None, ready=None, sessions=None, start_in=None, confirm=None,
@@ -120,7 +93,7 @@ def start(session_id=None, base=None, ready=None, sessions=None, start_in=None, 
     # A pause left behind by a session that died keeps the engine unloaded, and start_voice clears it itself, so
     # start does too (a pause while voice is on is the user's and is never touched here).
     home_dir = base or voice_start.home()
-    cleared = (home_dir / "paused").exists() and phone_contracts.clear_pause(home_dir, "voice_ctl_start")
+    cleared = (home_dir / "paused").exists() and lc.clear_pause(home_dir, "voice_ctl_start")
     if not _wait(ready, READY_WAIT_S if cleared else 0.0, sleep):
         return voice_start.NOT_READY
     if not session_id:
@@ -141,10 +114,9 @@ def start(session_id=None, base=None, ready=None, sessions=None, start_in=None, 
     return ""
 
 
-def run(command: str, base=None, bridge=None, sleep=time.sleep, arg=None) -> dict:
-    if command == "log":                        # reads two files: no bridge to build or probe
+def run(command: str, base=None, arg=None) -> dict:
+    if command == "log":                        # reads two files
         return log(base, **(arg or {}))
-    bridge = bridge or PhoneBridge(base)
     why = ""
     if command == "pause":
         why = voice_start.set_paused(True, base)
@@ -154,18 +126,10 @@ def run(command: str, base=None, bridge=None, sleep=time.sleep, arg=None) -> dic
         why = voice_start.stop_voice(base)
     elif command == "start":
         why = start(arg, base)
-    elif command == "phone-on":
-        why = phone_on(bridge, base, sleep)
-    elif command == "phone-off":
-        away_menu.end_away(base)
-    elif command == "bridge-stop":
-        away_menu.stop_bridge(bridge, base)
-        if not _wait(lambda: not bridge.running, BRIDGE_STOP_WAIT_S, sleep):   # SIGINT returns first
-            why = "The phone bridge is still running"
-    return state(bridge, base, why)
+    return state(base, why)
 
 
-def state(bridge, base=None, why: str = "") -> dict:
+def state(base=None, why: str = "") -> dict:
     """The one JSON object, read after the command ran. Each field falls back on its own."""
     def get(read, default):
         try:
@@ -174,8 +138,6 @@ def state(bridge, base=None, why: str = "") -> dict:
             return default
     voice = get(lambda: voice_start.voice_state(base), {"on": False, "paused": False, "session_id": None})
     return {"ok": not why, "why": why,
-            "away": bool(get(lambda: phone_contracts.read_away(base)["on"], False)),
-            "bridge": bool(get(lambda: bridge.running, False)),
             "voice": {"on": bool(voice["on"]), "paused": bool(voice["paused"]),
                       "session_id": voice.get("session_id") if voice["on"] else None,
                       "since": get(lambda: _session_time(base, "since"), None),
@@ -216,7 +178,7 @@ def _last_voice(base):
 def _tail_records(path):
     """The JSON objects in the last LOG_TAIL_BYTES of a jsonl file (topped up from its .1 right
     after a rotation), oldest first; a cut first line and lines that don't parse are skipped."""
-    return phone_contracts.read_jsonl_tail(path, LOG_TAIL_BYTES)
+    return lc.read_jsonl_tail(path, LOG_TAIL_BYTES)
 
 
 def _text(value):
@@ -228,7 +190,7 @@ def log(base=None, since=0.0, limit=LOG_LIMIT_DEFAULT, session=None) -> dict:
     home_dir = base or voice_start.home()
     spoken = []
     records = [r for r in _tail_records(home_dir / "spoken.jsonl") if isinstance(r.get("id"), str)]
-    for rec in phone_contracts.last_by_id(records).values():
+    for rec in lc.last_by_id(records).values():
         text, at = _text(rec.get("text")), _finite(rec.get("wall"))
         if text is None or at is None:
             continue
@@ -236,8 +198,7 @@ def log(base=None, since=0.0, limit=LOG_LIMIT_DEFAULT, session=None) -> dict:
         status = rec.get("status")
         spoken.append({"kind": "spoken", "at": at, "text": text, "id": rec["id"],
                        "session_id": sid if isinstance(sid, str) else None,
-                       "status": status if isinstance(status, str) else None,
-                       "complete": rec.get("complete") is True})
+                       "status": status if isinstance(status, str) else None})
     turns = []
     for rec in _tail_records(home_dir / "turns.jsonl"):
         text, at = _text(rec.get("text")), _finite(rec.get("wall_clock"))
@@ -303,7 +264,7 @@ def main(argv) -> int:
         out = run(command, arg=arg)
     except Exception as e:  # noqa: BLE001  (the board wants a line, not a traceback)
         why = "%s: %s" % (type(e).__name__, e)
-        out = {"ok": False, "why": why, "lines": []} if command == "log" else state(PhoneBridge(), None, why)
+        out = {"ok": False, "why": why, "lines": []} if command == "log" else state(None, why)
     print(json.dumps(out), flush=True)
     return 0
 

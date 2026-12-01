@@ -78,7 +78,7 @@ class RotateTests(TempBase):
         self.assertFalse((self.base / "metrics.jsonl.2").exists())
 
     def test_the_new_file_exists_empty_and_keeps_the_mode(self):
-        path = self.base / "speaker.jsonl"
+        path = self.base / "turns.jsonl"
         fd = os.open(str(path), os.O_CREAT | os.O_WRONLY, 0o600)
         os.write(fd, b"x" * 100)
         os.close(fd)

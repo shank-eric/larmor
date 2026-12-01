@@ -224,11 +224,11 @@ def stop_response(was_speaking: bool) -> Dict[str, Any]:
 def state_response(speaking: bool, queued: int, paused: bool, audio: str,
                    voice: Optional[tuple] = None, routing: Optional[tuple] = None) -> Dict[str, Any]:
     """GET /state answer. audio: starting | up | paused | away. voice (when the mic is
-    listening): (user_speaking, other_voices, user_speaking_since). routing (when the
+    listening): (user_speaking, user_speaking_since). routing (when the
     router is up): (route, away, phone). Clients read it with .get() and a default."""
     st: Dict[str, Any] = {"speaking": speaking, "queued": queued, "paused": paused, "audio": audio}
     if voice is not None:
-        st.update(user_speaking=voice[0], other_voices=voice[1], user_speaking_since=voice[2])
+        st.update(user_speaking=voice[0], user_speaking_since=voice[1])
     if routing is not None:
         st.update(route=routing[0], away=routing[1], phone=routing[2])
     return st
@@ -538,14 +538,11 @@ def append_jsonl(path: Any, obj: Dict[str, Any]) -> None:
 
 # Size caps for the logs under ~/.larmor (bytes). Past its cap a file is renamed to <name>.1
 # (one older generation, the previous .1 is overwritten) and recreated empty.
-# speaker.jsonl is capped well above the others: its turn lines carry 256-d embeddings, and
-# readiness and the voiceprint fit read both generations (at most twice the cap in memory).
 LOG_CAPS: Dict[str, int] = {
     "turns.jsonl": 4 * 1024 * 1024,
     "spoken.jsonl": 4 * 1024 * 1024,
     "notify.jsonl": 2 * 1024 * 1024,
     "metrics.jsonl": 1 * 1024 * 1024,
-    "speaker.jsonl": 12 * 1024 * 1024,
 }
 EAR_LOG_CAP = 5 * 1024 * 1024
 ENGINE_LOG_CAP = 5 * 1024 * 1024
@@ -598,12 +595,6 @@ def ear_alive(base: Optional[Any] = None) -> bool:
     except OSError:                                 # EPERM: it exists
         return True
     return True
-
-
-def jsonl_generations(path: Any) -> List[Path]:
-    """The existing files of a rotated log, oldest first: [path.1, path]."""
-    p = Path(path)
-    return [q for q in (p.with_name(p.name + ".1"), p) if q.exists()]
 
 
 def iter_jsonl(path: Any) -> Iterable[Dict[str, Any]]:

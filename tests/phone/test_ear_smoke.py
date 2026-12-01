@@ -163,7 +163,6 @@ class FakeMouth:
         self.cur_sink = sink
         self.holding = False
         self.speaking = self.sounding = self.paused = False
-        self.play_until = 0.0                   # when the reply last ended (the burst guard's reply gap)
         self.chunk = 0
         self.events = []
 
@@ -212,7 +211,6 @@ class MainRunTests(unittest.TestCase):
         ear.INFO = self.base / "ear.json"
         ear.PAUSED = self.base / "paused"
         ear.BASE = self.base
-        self._wait_for_barge_checks()
 
     @staticmethod
     def _restore(saved, saved_control):
@@ -224,25 +222,6 @@ class MainRunTests(unittest.TestCase):
         for server in self.servers:
             server.shutdown()
             server.server_close()
-
-    def _wait_for_barge_checks(self):
-        """The fake mic plays a few times faster than real time, so a barge-in speaker check on its own
-        thread (whose answer is due in half a real second) could land after the loud stretch was over,
-        and a loaded machine would flip the verdict to fail_open. The ear loop waits for each check's
-        answer instead, as it effectively does at real time."""
-        from unittest import mock
-        import speaker_log
-        real = speaker_log.SpeakerLog.barge_check
-
-        def barge_check(this, *args, **kwargs):
-            check = real(this, *args, **kwargs)
-            deadline = time.time() + 20.0
-            while check.verdict is None and time.time() < deadline:
-                time.sleep(0.002)
-            return check
-        patch = mock.patch.object(speaker_log.SpeakerLog, "barge_check", barge_check)
-        patch.start()
-        self.addCleanup(patch.stop)
 
     def start_main(self):
         errors = []
@@ -266,9 +245,6 @@ class MainRunTests(unittest.TestCase):
         return pc.read_jsonl(ear.OUT)
 
     def test_main_hears_a_turn_and_exits_when_the_mic_ends(self):
-        patcher = mock.patch.dict(os.environ, {"LARMOR_SPEAKER_LOG": "1"})    # the log is off with the gate off
-        patcher.start()
-        self.addCleanup(patcher.stop)
         thread, errors = self.start_main()
         self.finish(thread, errors)
         turns = self.turns()
@@ -277,29 +253,17 @@ class MainRunTests(unittest.TestCase):
         self.assertTrue(self.audio.closed)
         self.assertFalse(ear.INFO.exists(), "main() removes ear.json on the way out")
         self.assertEqual(pc.read_route(self.base), pc.ROUTE_MAC)
-        speaker_lines = self.speaker_lines()
-        self.assertEqual([line["wall_clock"] for line in speaker_lines], [turns[0]["wall_clock"]])
-        self.assertEqual(len(speaker_lines[0]["emb"]), 256)
 
-    def speaker_lines(self, timeout=10.0, kind=None):
-        """The speaker log is written on a background thread, after the turn. With `kind`, wait
-        for a line of that kind too."""
-        path = self.base / "speaker.jsonl"
-        deadline = time.time() + timeout
-        while time.time() < deadline and not (
-                path.exists() and (kind is None or any(line.get("kind") == kind for line in pc.read_jsonl(path)))):
-            time.sleep(0.05)
-        return pc.read_jsonl(path)
-
-    def gate_run(self, mode, threshold, away=False, **gate):
-        """main() with two seconds of loud "speech" (long enough to be gated) and the gate switched
-        through speaker-gate.json, against a voiceprint no turn can reach when threshold > 1."""
-        import speaker_log
-        (self.base / speaker_log.VOICEPRINT_NAME).write_text(json.dumps(
-            {"model": speaker_log.MODEL_NAME, "threshold": threshold, "vector": [1.0] * 256}))
-        (self.base / speaker_log.GATE_FILE).write_text(json.dumps(dict(gate, mode=mode)))
-        if away:
-            pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone", keep_mac_mic=True))
+    def test_a_leftover_gate_file_changes_nothing(self):
+        """The speaker gate is gone, but a user may still have its files and env. Two seconds of loud
+        "speech" with a gate file set to on, a voiceprint and both env switches: one turn goes out
+        and nothing is written for a speaker log."""
+        (self.base / "speaker-gate.json").write_text(json.dumps({"mode": "on", "room": "noisy"}))
+        (self.base / "voiceprint-trial.json").write_text(json.dumps(
+            {"model": "wespeaker", "threshold": 2.0, "vector": [1.0] * 256}))
+        patcher = mock.patch.dict(os.environ, {"LARMOR_SPEAKER_LOG": "1", "LARMOR_SPEAKER_GATE": "on"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         class LongAudio(FakeMicAudio):
             def frames(inner):
@@ -308,74 +272,19 @@ class MainRunTests(unittest.TestCase):
                 loud = (0.3 * np.sin(np.arange(chunk) * 2 * np.pi * 220 / ear.SR)).astype(np.float32)
                 for seconds, samples in ((1.0, quiet), (2.0, loud), (3.0, quiet)):
                     for _ in range(int(seconds / (chunk / ear.SR))):
-                        # the quiet after the turn at near real time: the speaker windows of a gated
-                        # turn are scored by the real model while it lasts
-                        time.sleep(0.04 if samples is quiet else 0.002)
+                        time.sleep(0.002)
                         yield samples
 
         self.audio = LongAudio()
         thread, errors = self.start_main()
-        if away:
-            time.sleep(0.5)
-            pc.away_path(self.base).unlink()
         self.finish(thread, errors)
-        return self.turns(), self.speaker_lines()
+        self.assertEqual([t["text"] for t in self.turns()], [TRANSCRIPT])
+        self.assertFalse((self.base / "speaker.jsonl").exists())
 
-    def test_gate_on_drops_a_turn_that_does_not_match_and_logs_the_decision(self):
-        turns, _ = self.gate_run("on", 2.0)
-        self.assertEqual(turns, [])
-        lines = self.speaker_lines(kind="windows")
-        self.assertEqual([(line["gate"], line["gate_mode"], line["text"], line["windows"])
-                          for line in lines if "kind" not in line], [("drop", "on", TRANSCRIPT, True)])
-        windows = [line for line in lines if line.get("kind") == "windows"]
-        self.assertEqual([(line["outcome"], line["emitted"], line["cut_text"]) for line in windows],
-                         [("drop", False, TRANSCRIPT)])
-
-    def test_gate_on_lets_a_matching_turn_through_with_one_speaker_line(self):
-        turns, _ = self.gate_run("on", -2.0, cluster_threshold=-2.0)
-        self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
-        lines = self.speaker_lines(kind="windows")
-        self.assertEqual([line["gate"] for line in lines if "kind" not in line], ["pass"])
-        windows = [line for line in lines if line.get("kind") == "windows"]
-        self.assertEqual([(line["outcome"], line["emitted"], line["text"], line["cuts"]) for line in windows],
-                         [("pass", True, TRANSCRIPT, [])])
-        self.assertEqual(windows[0]["wall_clock"], turns[0]["wall_clock"])
-
-    def test_windows_off_is_the_whole_turn_gate_as_before(self):
-        turns, lines = self.gate_run("on", 2.0, windows=False)
-        self.assertEqual(turns, [])
-        self.assertEqual([(line["gate"], line["gate_mode"], line["text"]) for line in lines],
-                         [("drop", "on", TRANSCRIPT)])
-
-    def test_gate_off_without_the_env_writes_no_speaker_log(self):
-        with mock.patch.dict(os.environ):
-            os.environ.pop("LARMOR_SPEAKER_LOG", None)
-            turns, lines = self.gate_run("off", 2.0)
-        self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
-        self.assertEqual(lines, [])
-
-    def test_gate_off_and_away_mode_while_not_away_only_log(self):
-        patcher = mock.patch.dict(os.environ, {"LARMOR_SPEAKER_LOG": "1"})    # the log is off with the gate off
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        for mode in ("off", "away"):
-            with self.subTest(mode=mode):
-                (self.base / "turns.jsonl").unlink(missing_ok=True)
-                (self.base / "speaker.jsonl").unlink(missing_ok=True)
-                turns, lines = self.gate_run(mode, 2.0)
-                self.assertEqual([t["text"] for t in turns], [TRANSCRIPT])
-                self.assertEqual(len(lines), 1)
-                self.assertNotIn("gate", lines[0])
-
-    def tv_run(self, gate=None):
+    def tv_run(self):
         """main() hearing 1 s of quiet, then 3 s of "TV" voice: a reply is queued as it starts and
-        becomes audible 1.5 s in. Chunks are paced at 20 ms so a speaker check can answer in time.
-        Returns the mouth's events and the chunk at which the reply became audible."""
-        import speaker_log
-        (self.base / speaker_log.VOICEPRINT_NAME).write_text(json.dumps(
-            {"model": speaker_log.MODEL_NAME, "threshold": -2.0, "vector": [1.0] * 256}))
-        if gate is not None:
-            (self.base / speaker_log.GATE_FILE).write_text(json.dumps(gate))
+        becomes audible 1.5 s in. Returns the mouth's events and the chunk at which the reply
+        became audible."""
         ear.Mouth = FakeMouth
         chunk_s = ear.FRAME * CHUNK_FRAMES / ear.SR
         audible_at = int(2.5 / chunk_s)
@@ -406,20 +315,6 @@ class MainRunTests(unittest.TestCase):
         (_, paused_at), (_, stopped_at) = events
         self.assertGreaterEqual(paused_at, audible_at, "paused before the reply made a sound")
         self.assertGreaterEqual(stopped_at, audible_at + 7, "0.9 s of voice heard over the reply")
-
-    def test_gate_on_keeps_talking_over_a_voice_under_the_barge_threshold(self):
-        events, _ = self.tv_run({"mode": "on", "barge_threshold": 2.0})
-        self.assertEqual(events, [])
-        barges = [line for line in self.speaker_lines() if line.get("kind") == "barge"]
-        self.assertGreaterEqual(len(barges), 1)
-        self.assertEqual({line["barge"] for line in barges}, {"ignore"})
-
-    def test_gate_on_stops_for_a_voice_at_or_above_the_barge_threshold(self):
-        events, audible_at = self.tv_run({"mode": "on", "barge_threshold": -2.0})
-        self.assertEqual([kind for kind, _ in events], ["pause", "stop"])
-        self.assertGreaterEqual(events[0][1], audible_at + 4, "paused only after 0.5 s was scored")
-        barges = [line for line in self.speaker_lines() if line.get("kind") == "barge"]
-        self.assertEqual([line["barge"] for line in barges], ["pass"])
 
     def test_main_starts_in_away_mode_without_the_mic_then_opens_it(self):
         pc.write_json(pc.away_path(self.base), pc.away_record(True, by="phone"))

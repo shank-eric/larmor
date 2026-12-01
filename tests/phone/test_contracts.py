@@ -118,10 +118,10 @@ class EarApiTests(unittest.TestCase):
     def test_state_response(self):
         self.assertEqual(self.wire(pc.state_response(False, 0, False, "up")),
                          '{"speaking": false, "queued": 0, "paused": false, "audio": "up"}')
-        full = pc.state_response(True, 2, False, "away", (True, False, 12.5), ("phone", True, True))
+        full = pc.state_response(True, 2, False, "away", (True, 12.5), ("phone", True, True))
         self.assertEqual(self.wire(full),
                          '{"speaking": true, "queued": 2, "paused": false, "audio": "away", '
-                         '"user_speaking": true, "other_voices": false, "user_speaking_since": 12.5, '
+                         '"user_speaking": true, "user_speaking_since": 12.5, '
                          '"route": "phone", "away": true, "phone": true}')
         self.assertEqual(list(pc.state_response(False, 0, False, "up", None, ("mac", False, False))),
                          ["speaking", "queued", "paused", "audio", "route", "away", "phone"])

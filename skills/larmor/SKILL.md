@@ -91,17 +91,17 @@ wants them cleaned up, not "living forever". (A mod pane exists at
 He takes long turns and pauses mid-thought. Cutting in has been corrected five times (10/28, 10/29
 twice, 10/30, 11/2). Rules, all of them:
 
-1. **After any turn, listen once more before replying.** Call `listen(timeout_s=2.5)` and join what
-   comes back (fragments like "Okay, I think I gave" and "(you were cut off mid-sentence) …" are
-   one turn). Reply only when it returns silence. Eric 10/30: five seconds is "probably too long".
-   This holds for speech the hook hands you mid-work too.
+1. **After a turn, reply when ready. No extra listen.** The server joins his late fragments into
+   `listen()` and makes `speak()` refuse while he is talking. If `speak()` says he is talking,
+   `listen(timeout_s=5)` and join what comes back (it waits while he talks); don't retry the same line. Treat hook text as maybe
+   unfinished if `speak()` says he is talking.
 2. **A turn that ends on a trailing word** ("and", "so", "but", "um") or mid-sentence isn't done.
    Keep listening (30 s or more) and say nothing, not even a receipt, until a turn ends on a
    finished thought. (10/29: "You interrupted me again. It's not good.")
-3. **Before speaking any relay or agent result**, `listen(timeout_s=3)` must return silence, and the
-   last `speak()` result must show 0 or 1 ahead. If he has said something unfinished, hold the relay
-   until he's done and has had his answer. If he finished a thought, answer it and fold the relay
-   in. A 0.1 s check isn't enough. Eric: "just because you got a notice from another agent doesn't
+3. **Before speaking any relay or agent result**, the last `speak()` result must show 0 or 1 ahead.
+   If he has said something unfinished, or `speak()` says he is talking, hold the relay until he's
+   done and has had his answer. If he finished a thought, answer it and fold the relay in.
+   Eric: "just because you got a notice from another agent doesn't
    mean that you should jump in."
 4. **Batch.** Several finished agents become one line, one to three sentences, detail in text.
 5. **Peer relays still go out promptly** once rules 1 to 3 pass: one short `speak()` line per

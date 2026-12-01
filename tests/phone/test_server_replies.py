@@ -198,6 +198,108 @@ class SpeakTests(unittest.TestCase):
         resp.json.side_effect = ValueError("not json")
         with mock.patch.object(srv.requests, "post", return_value=resp):
             self.assertTrue(srv.speak("Hello.").startswith("speak failed"))
+    # ---- he is talking: speak refuses, listen joins late fragments ----
+    def write_turn(self, text, wall):
+        if srv._state["cursor"] is None:
+            srv._skip_turns()
+        with open(srv.TURNS, "a") as f:
+            f.write(json.dumps({"type": "turn", "text": text, "wall_clock": wall}) + "\n")
+
+    def test_speak_refuses_while_he_is_talking_and_queues_nothing(self):
+        with mock.patch.object(srv, "_user_speaking", lambda *a: True):
+            out = srv.speak("Hello there.")
+        self.assertIn("he is talking", out)
+        self.assertIn("listen(timeout_s=5)", out)
+        self.assertEqual(self.engine.texts, [])
+        self.assertEqual(self.statuses()[0], [])
+
+    def test_speak_queues_when_state_says_not_talking_or_is_unreachable(self):
+        with mock.patch.object(srv, "_user_speaking", lambda *a: False):
+            self.assertTrue(srv.speak("Hello.").startswith("queued"))
+        with mock.patch.object(srv.requests, "get", side_effect=OSError("down")):
+            self.assertFalse(srv._user_speaking())
+
+    def test_user_speaking_reads_state(self):
+        with mock.patch.object(srv.requests, "get") as get:
+            get.return_value.json.return_value = {"user_speaking": True}
+            self.assertTrue(srv._user_speaking())
+            get.return_value.json.return_value = {}
+            self.assertFalse(srv._user_speaking())
+
+    def test_listen_joins_late_fragments_while_he_talks(self):
+        now = time.time()
+        self.write_turn("Okay, I think I gave", now - 1)
+        calls = [0]
+
+        def talking():
+            calls[0] += 1
+            if calls[0] == 3:
+                self.write_turn("you the whole picture.", now)
+            return calls[0] < 5
+
+        with mock.patch.object(srv, "_user_speaking", talking):
+            out = srv.listen(timeout_s=5)
+        self.assertEqual(out, "Okay, I think I gave\nyou the whole picture.")
+        self.assertEqual(srv._delivered(), now)
+
+    def test_listen_join_stops_at_the_cap(self):
+        self.write_turn("Still going", time.time())
+        t0 = time.time()
+        with mock.patch.object(srv, "_user_speaking", lambda *a: True), \
+                mock.patch.object(srv, "LISTEN_JOIN_MAX_S", 0.3):
+            out = srv.listen(timeout_s=5)
+        self.assertEqual(out, "Still going")
+        self.assertLess(time.time() - t0, 3)
+        self.assertGreaterEqual(srv.LISTEN_JOIN_MAX_S, 65.0)
+
+    def test_listen_returns_the_fragment_written_just_before_the_flag_clears(self):
+        now = time.time()
+        self.write_turn("Okay, I think I gave", now - 1)
+        calls = [0]
+
+        def talking(*a):
+            calls[0] += 1
+            if calls[0] == 2:                    # last fragment lands, then the flag clears
+                self.write_turn("you the whole picture.", now)
+                return False
+            return True
+
+        with mock.patch.object(srv, "_user_speaking", talking):
+            out = srv.listen(timeout_s=5)
+        self.assertEqual(out, "Okay, I think I gave\nyou the whole picture.")
+
+    def test_listen_keeps_waiting_while_a_segment_is_open(self):
+        t0 = time.time()
+        with mock.patch.object(srv, "_user_speaking", lambda *a: time.time() - t0 < 1.0):
+            out = srv.listen(timeout_s=0.2)
+            self.assertEqual(out, "(silence)")
+        self.assertGreaterEqual(time.time() - t0, 1.0)
+
+    def test_listen_open_segment_wait_is_capped(self):
+        t0 = time.time()
+        with mock.patch.object(srv, "_user_speaking", lambda *a: True), \
+                mock.patch.object(srv, "LISTEN_JOIN_MAX_S", 0.5):
+            self.assertEqual(srv.listen(timeout_s=0.1), "(silence)")
+        self.assertLess(time.time() - t0, 3)
+
+    def test_speak_stops_refusing_once_the_segment_is_older_than_the_hold_cap(self):
+        def state(since):
+            return mock.Mock(json=lambda: {"user_speaking": True, "user_speaking_since": since,
+                                           "audio": "up"})
+        with mock.patch.object(srv.requests, "get", return_value=state(time.time() - 5)):
+            self.assertTrue(srv._user_speaking(srv.USER_HOLD_MAX_S))
+        with mock.patch.object(srv.requests, "get",
+                               return_value=state(time.time() - srv.USER_HOLD_MAX_S - 1)):
+            self.assertFalse(srv._user_speaking(srv.USER_HOLD_MAX_S))
+            self.assertTrue(srv.speak("Hello.").startswith("queued"))
+
+    def test_a_fragment_after_a_refusal_arrives_once(self):
+        with mock.patch.object(srv, "_user_speaking", lambda *a: True):
+            self.write_turn("and another thing", time.time())
+            out = srv.speak("Hello.")
+            self.assertIn('"and another thing"', out)
+            self.assertEqual(srv.listen(timeout_s=0.1), "(silence)")
+
 
 class StoppableProc:
     def __init__(self):

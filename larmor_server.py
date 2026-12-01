@@ -49,9 +49,14 @@ LOADING_NOTE = ("voice loading: the speech models are reloading after a long pau
 # Pause stops the ear's audio helper so the mic is free for other apps; resume reopens it.
 MIC_LOADING_NOTE = ("voice loading: the microphone is reopening after a pause (a second or two). "
                     "{what} Try again in a moment.")
+# speak() refuses while the ear's mic has his speech segment open; the agent listens and joins.
+TALKING_NOTE = ("(not spoken: he is talking right now. Do not reply yet: call listen(timeout_s=5) "
+                "and join what he says. It waits for him to finish; don't retry the same line.)")
+USER_HOLD_MAX_S = 20.0              # the ear's HOLD_MAX_S: it holds no line longer than this
 EAR_SCRIPT = str(Path(__file__).resolve().parent / "larmor_ear.py")
 ENGINE = lc.ENGINE_URL
 
+LISTEN_JOIN_MAX_S = 65.0            # above the ear's 60 s segment cap (MAX_TURN_S)
 POLL_S = 0.02                       # 20 ms: the transport should never be the bottleneck
 # A mic claim is a lease, not a lock: sessions get abandoned (escape, closed terminal)
 # without end_voice(), and a lock would then block every other agent forever. The
@@ -295,19 +300,16 @@ def _listen(timeout_s: float) -> str:
     deadline = t_call + timeout_s
     turns: list[dict] = []
     while True:
-        _state["buffered"].extend(_drain())
-        # the heard hook may have delivered some of these mid-work after we buffered them
-        done = _delivered()
-        turns = [t for t in _state["buffered"] if t["t_user_end"] > done]
-        _state["buffered"] = []
+        turns = _new_turns()                     # skips what the heard hook delivered mid-work
         if turns:
             break
         if _paused():                            # checked each poll: a pause mid-listen returns too
             return LISTEN_PAUSED_NOTE
         if _stopped_from_menu_or_off():          # the menu's Stop voice, or the idle watch, ended it
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
-        if time.time() >= deadline:
-            break
+        if time.time() >= deadline and not (
+                time.time() < deadline + LISTEN_JOIN_MAX_S and _user_speaking()):
+            break                                # an open segment is not silence: keep waiting
         time.sleep(POLL_S)
     if not turns:
         # the heard hook delivers mid-work speech too; delivered_until covers both paths
@@ -315,6 +317,13 @@ def _listen(timeout_s: float) -> str:
             _auto_off(f"nobody has spoken for {int(SILENCE_OFF_S // 60)} minutes")
             return AUTO_OFF_NOTE.format(why=_calls["off_why"])
         return "(silence)"
+    t_join = time.time()
+    while _user_speaking() and time.time() - t_join < LISTEN_JOIN_MAX_S:
+        time.sleep(POLL_S)                       # he is mid-sentence: join the late fragments
+        turns += _new_turns(turns)
+    turns += _new_turns(turns)                   # the turn's last fragment lands before the flag clears
+    if time.time() > t_join + POLL_S:
+        _metric("listen_join_ms", ms=round((time.time() - t_join) * 1000, 1))
     _calls["heard"] = time.time()
     _mark_delivered(max(t["t_user_end"] for t in turns))
     t_ret = time.time()
@@ -325,6 +334,29 @@ def _listen(timeout_s: float) -> str:
 
 
 # ── voice ─────────────────────────────────────────────────────────────────────
+
+def _new_turns(have=()) -> list[dict]:
+    """Turns the ear wrote that this agent hasn't heard (by any path) and isn't holding in `have`."""
+    _state["buffered"].extend(_drain())
+    done = _delivered()
+    new = [t for t in _state["buffered"] if t["t_user_end"] > done and t not in have]
+    _state["buffered"] = []
+    return new
+
+
+def _user_speaking(max_age_s: float | None = None) -> bool:
+    """True while the ear's mic has his speech segment open (and, with max_age_s, younger than
+    that). Fails open: any error is False."""
+    try:
+        r = requests.get(lc.ear_url(_ear_port(), lc.STATE_PATH), timeout=lc.STATE_TIMEOUT_S)
+        st = r.json()
+        if not st.get("user_speaking", False):
+            return False
+        since = st.get("user_speaking_since")
+        return max_age_s is None or since is None or time.time() - since < max_age_s
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def _ear_alive() -> bool:
     p = _ear["proc"]
@@ -467,6 +499,9 @@ def speak(text: str) -> str:
                 return PAUSED_NOTE + _heard_while_working()
             _record_spoken(text, lc.ST_NOT_SPOKEN_LOADING, msg_id)
             return MIC_LOADING_NOTE.format(what="Not spoken.") + _heard_while_working()
+        if _user_speaking(USER_HOLD_MAX_S):
+            _metric("speak_refused_talking")
+            return TALKING_NOTE + _heard_while_working()
         return _speak(text, msg_id)
 
 
@@ -530,10 +565,7 @@ def _heard_while_working() -> str:
     """
     if _state["was_away"] or not _owns_mic():
         return ""                                # listen() resyncs when we regain the mic
-    _state["buffered"].extend(_drain())
-    done = _delivered()
-    turns = [t for t in _state["buffered"] if t["t_user_end"] > done]
-    _state["buffered"] = []
+    turns = _new_turns()
     if not turns:
         return ""
     _calls["heard"] = time.time()

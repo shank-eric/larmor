@@ -222,6 +222,10 @@ class SpeakerSide(unittest.TestCase):
         self.messages = []
         self.saved_env = {k: os.environ.pop(k, None) for k in ("LARMOR_SPEAKER_GATE", "LARMOR_SPEAKER_THRESHOLD")}
         self.addCleanup(self._restore_env)
+        # a check's deadline is real time, and a loaded machine misses it: only the test of the deadline
+        # itself (below) may see a fail_open that was not asked for
+        self.addCleanup(setattr, speaker_log, "BARGE_TIMEOUT_S", speaker_log.BARGE_TIMEOUT_S)
+        speaker_log.BARGE_TIMEOUT_S = 30.0
 
     def _restore_env(self):
         for key, value in self.saved_env.items():
@@ -246,6 +250,9 @@ class SpeakerSide(unittest.TestCase):
     def verdict(self, check, timeout=2.0):
         deadline = time.time() + timeout
         while check.poll() is None and time.time() < deadline:
+            time.sleep(0.005)
+        while (all(line["wall_clock"] != check.wall_clock for line in self.lines())
+               and time.time() < deadline):                     # the verdict is set just before its line is written
             time.sleep(0.005)
         return check.poll()
 

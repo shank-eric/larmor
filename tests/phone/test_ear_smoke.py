@@ -163,6 +163,7 @@ class FakeMouth:
         self.cur_sink = sink
         self.holding = False
         self.speaking = self.sounding = self.paused = False
+        self.play_until = 0.0                   # when the reply last ended (the burst guard's reply gap)
         self.chunk = 0
         self.events = []
 
@@ -211,6 +212,7 @@ class MainRunTests(unittest.TestCase):
         ear.INFO = self.base / "ear.json"
         ear.PAUSED = self.base / "paused"
         ear.BASE = self.base
+        self._wait_for_barge_checks()
 
     @staticmethod
     def _restore(saved, saved_control):
@@ -222,6 +224,25 @@ class MainRunTests(unittest.TestCase):
         for server in self.servers:
             server.shutdown()
             server.server_close()
+
+    def _wait_for_barge_checks(self):
+        """The fake mic plays a few times faster than real time, so a barge-in speaker check on its own
+        thread (whose answer is due in half a real second) could land after the loud stretch was over,
+        and a loaded machine would flip the verdict to fail_open. The ear loop waits for each check's
+        answer instead, as it effectively does at real time."""
+        from unittest import mock
+        import speaker_log
+        real = speaker_log.SpeakerLog.barge_check
+
+        def barge_check(this, *args, **kwargs):
+            check = real(this, *args, **kwargs)
+            deadline = time.time() + 20.0
+            while check.verdict is None and time.time() < deadline:
+                time.sleep(0.002)
+            return check
+        patch = mock.patch.object(speaker_log.SpeakerLog, "barge_check", barge_check)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def start_main(self):
         errors = []

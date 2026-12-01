@@ -3,9 +3,8 @@
 Spike result: Web Push with VAPID from the page's service worker works under the
 user-installed CA, so there is no ntfy or Pushover fallback in the contracts.
 
-The bridge tails notify.jsonl (hooks and the server only append) and decides
-whether to send: page-visible gate, voice lines only in Away mode, Mac-idle gate
-for hook events (skipped in Away mode), a
+The bridge tails notify.jsonl (the server only appends) and decides
+whether to send: page-visible gate, notifications only in Away mode, a
 throttle of one notification per session per window, and a per-session tag so a
 new notification replaces the old one.
 
@@ -34,7 +33,6 @@ import os
 import re
 import ssl
 import struct
-import subprocess
 import time
 import weakref
 from pathlib import Path
@@ -236,24 +234,6 @@ async def vapid_handler(request: web.Request) -> web.StreamResponse:
 
 
 # ---------------------------------------------------------------- gates ----
-_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
-
-
-def _run_ioreg() -> str:
-    return subprocess.run(["ioreg", "-c", "IOHIDSystem"], stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, universal_newlines=True,
-                          timeout=3).stdout
-
-
-def mac_idle_seconds() -> Optional[float]:
-    """HID idle time from `ioreg -c IOHIDSystem`, or None when unknown."""
-    try:
-        match = _IDLE_RE.search(_run_ioreg())
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    return int(match.group(1)) / 1e9 if match else None
-
-
 def page_visible(app: web.Application) -> bool:
     """True when any paired phone page has told us it is visible."""
     return any(getattr(c, "visible", False) for c in app["conns"] if c.authed)
@@ -290,23 +270,17 @@ def tag_for(event: Dict[str, Any]) -> str:
     return "larmor-" + (re.sub(r"[^A-Za-z0-9_-]", "", key)[:40] or "session")
 
 
-VOICE_KINDS = (pc.N_SPEAK, pc.N_WAITING)
-
-
 def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Optional[str]:
     """Why this event gets no notification ("kind", "stale", "already alerted", "throttled",
-    "page visible", "not away", "mac active"), or None to send it.
+    "page visible", "not away"), or None to send it.
 
     One "waiting" alert per wait: a session that goes back into listen() with nothing new
     gets no second one until it speaks again or the user takes a turn. At most one
     notification per session per throttle window, except that a speak line isn't held
     back by an alert of another kind in the window, and none while the page is
     visible. Voice lines and waits (speak, waiting) notify only in Away mode: a voice
-    conversation leaves the keyboard and mouse untouched, so the Mac looks idle while the
-    user is right there talking. Hook events (permission, idle_input, finished) notify in
-    Away mode, or when the Mac is idle. Away skips the idle check, never the visible
-    check. An unknown idle time (ioreg failed) counts as idle, so a broken probe makes
-    alerts noisier, not silent."""
+    conversation leaves the keyboard and mouse untouched, so the Mac would look idle while
+    the user is right there talking. Away never skips the visible check."""
     notify = app["config"].get("notify", {})
     if event.get("kind") not in pc.NOTIFY_KINDS:
         return "kind"
@@ -321,12 +295,7 @@ def block_reason(event: Dict[str, Any], app: web.Application, now: float) -> Opt
         return "throttled"
     if page_visible(app):
         return "page visible"
-    if pc.read_away(app["base"]).get("on"):
-        return None
-    if event.get("kind") in VOICE_KINDS:
-        return "not away"
-    idle = mac_idle_seconds()
-    return None if idle is None or idle > float(notify.get("mac_idle_s", 120)) else "mac active"
+    return None if pc.read_away(app["base"]).get("on") else "not away"
 
 
 def _waiting_already_alerted(event: Dict[str, Any], app: web.Application) -> bool:
@@ -344,7 +313,7 @@ def _waiting_already_alerted(event: Dict[str, Any], app: web.Application) -> boo
 
 
 def _speak_after_other_alert(event: Dict[str, Any], app: web.Application) -> bool:
-    """A speak line is what the user wants to hear about, so a "waiting" or hook alert
+    """A speak line is what the user wants to hear about, so a "waiting" alert
     inside the window doesn't hold it back. Two speak lines are still throttled."""
     return event.get("kind") == pc.N_SPEAK and \
         _st(app).last_sent_kind.get(session_key(event)) != pc.N_SPEAK
@@ -356,8 +325,6 @@ def should_notify(event: Dict[str, Any], app: web.Application, now: float) -> bo
 
 # -------------------------------------------------------------- payload ----
 def _spoken_text(event: Dict[str, Any], base: Optional[Any]) -> str:
-    if event.get("text"):
-        return str(event["text"])
     msg_id = event.get("msg_id")
     if msg_id:
         rec = pc.find_spoken(pc.spoken_log_path(base), msg_id)

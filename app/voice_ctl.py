@@ -125,7 +125,7 @@ def start(session_id=None, base=None, ready=None, sessions=None, start_in=None, 
     # A pause left behind by a session that died keeps the engine unloaded, and start_voice clears it itself, so
     # start does too (a pause while voice is on is the user's and is never touched here).
     home_dir = base or voice_start.home()
-    cleared = (home_dir / "paused").exists() and voice_start.clear_pause(home_dir, "voice_ctl_start")
+    cleared = (home_dir / "paused").exists() and phone_contracts.clear_pause(home_dir, "voice_ctl_start")
     if not _wait(ready, READY_WAIT_S if cleared else 0.0, sleep):
         return voice_start.NOT_READY
     if not session_id:

@@ -19,10 +19,15 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import phone_contracts as pc  # noqa: E402
 
 LINE = "/larmor"
 TITLE = "Start voice"
@@ -213,28 +218,13 @@ def voice_items(voice: Dict[str, Any]) -> Dict[str, Any]:
             "pause_title": "Resume voice" if voice.get("paused") else "Pause voice"}
 
 
-def clear_pause(home_dir: Path, by: str) -> bool:
-    """Remove the pause flag and, when this call removed it, log pause_cleared with `by` to
-    metrics.jsonl (the server's _clear_pause and the phone's do the same, each with its own `by`)."""
-    try:
-        (home_dir / "paused").unlink()
-    except OSError:
-        return False
-    try:
-        with open(str(home_dir / "metrics.jsonl"), "a") as f:
-            f.write(json.dumps({"kind": "pause_cleared", "by": by, "wall": time.time()}) + "\n")
-    except OSError:
-        pass
-    return True
-
-
 def set_paused(paused: bool, base: Optional[Path] = None, by: str = "menu_resume") -> str:
     """Pause or resume voice: the file the ear, server and Stop hook watch. "" when done, else
     why not (nothing to pause while voice is off). `by` names the caller in the pause_cleared log."""
     home_dir = base or home()
     flag = home_dir / "paused"
     if not paused:
-        clear_pause(home_dir, by)
+        pc.clear_pause(home_dir, by)
         return ""
     if not voice_state(home_dir)["on"]:
         return "Voice isn't on"
@@ -292,7 +282,7 @@ def stop_voice(base: Optional[Path] = None, now: Optional[float] = None, command
         if _ear_pid(home_dir) is None:
             break
         sleep(0.1)
-    clear_pause(home_dir, "menu_stop")
+    pc.clear_pause(home_dir, "menu_stop")
     return ""
 
 

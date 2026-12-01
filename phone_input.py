@@ -139,22 +139,12 @@ async def handle_hello(conn: Any, msg: Dict[str, Any]) -> None:
 
 
 # ------------------------------------------------------------------ ear ----
-def read_ear_port(base: Optional[Any] = None) -> Optional[int]:
-    """The ear's random control port from ~/.larmor/ear.json, the same field
-    larmor_server._ear_port reads ("port"). None when no ear is running."""
-    data = pc.read_json(pc.ear_info_path(base))
-    try:
-        return int(data["port"])
-    except (TypeError, KeyError, ValueError):
-        return None
-
-
 async def call_ear_inject(pcm: bytes, turn_id: str, interrupt: bool,
                           base: Optional[Any] = None) -> Dict[str, Any]:
     """POSTs the press to the ear's /inject (local HTTP, 127.0.0.1 only) with the turn
     id header, and returns the parsed {ok, text, dropped} body. Raises EarUnavailable
     when no ear answers, and aiohttp errors for a bad reply."""
-    port = read_ear_port(base)
+    port = pc.read_ear_port(base)
     if port is None:
         raise EarUnavailable("no ear.json")
     headers = {pc.INJECT_TURN_HEADER: turn_id, "Content-Type": pc.INJECT_CONTENT_TYPE}
@@ -172,7 +162,7 @@ async def call_ear_inject(pcm: bytes, turn_id: str, interrupt: bool,
 async def stop_ear_mouth(base: Optional[Any] = None) -> bool:
     """POST /stop on the ear (its existing "stop talking now"). True when it was speaking.
     Best effort: any failure counts as "was not speaking"."""
-    port = read_ear_port(base)
+    port = pc.read_ear_port(base)
     if port is None:
         return False
     try:
@@ -292,7 +282,7 @@ def echo_hold(conn: Any) -> bool:
 async def mac_is_speaking(base: Optional[Any] = None) -> bool:
     """The ear's /state: a reply is playing on the Mac speaker (route not the phone). The phone
     mic hears it, with no echo reference, so it is not the user. Failure means "no"."""
-    port = read_ear_port(base)
+    port = pc.read_ear_port(base)
     if port is None:
         return False
     try:
@@ -309,7 +299,7 @@ async def release_ear_floor(base: Optional[Any] = None) -> None:
     deaf to turns while a press is open, up to PRESS_OPEN_S), and only an /inject closes it.
     An empty /inject does: the ear marks the press over, then drops the empty audio as
     too_short before it would touch the Mouth. Best effort."""
-    port = read_ear_port(base)
+    port = pc.read_ear_port(base)
     if port is None:
         return
     headers = {pc.INJECT_TURN_HEADER: "release", "Content-Type": pc.INJECT_CONTENT_TYPE}

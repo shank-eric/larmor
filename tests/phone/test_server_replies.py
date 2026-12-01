@@ -50,6 +50,14 @@ class FakeProc:
         return None
 
 
+def use_fake_engine(case):
+    """Point the server at a fake engine for the test, so nothing reaches the real one."""
+    engine_srv = ThreadedEngine(FakeEngine(seconds=0.3))
+    saved = srv.ENGINE
+    srv.ENGINE = engine_srv.url
+    case.addCleanup(lambda: (setattr(srv, "ENGINE", saved), engine_srv.close()))
+
+
 @unittest.skipIf(srv is None, SKIP)
 class SpeakTests(unittest.TestCase):
     def setUp(self):
@@ -84,7 +92,7 @@ class SpeakTests(unittest.TestCase):
         threading.Thread(target=self.ear_srv.serve_forever, daemon=True).start()
         self.addCleanup(self.ear_srv.server_close)
         self.addCleanup(self.ear_srv.shutdown)
-        pc.write_json(srv.EAR_INFO, {"port": self.ear_srv.server_address[1], "pid": 1})
+        pc.write_json(pc.ear_info_path(srv.HOME), {"port": self.ear_srv.server_address[1], "pid": 1})
         # Away's phone-bridge checks: ready, and a bridge that answers at once, unless a test says
         saved_bridge = (srv.bridge_auto.readiness, srv._wait_bridge, srv.AWAY_BRIDGE_WAIT_S)
         self.addCleanup(self._restore_bridge, saved_bridge)
@@ -454,6 +462,7 @@ class MenuStopTests(unittest.TestCase):
     server lets go of the mic and tells the agent. end_voice and the auto-offs write no owner."""
 
     def setUp(self):
+        use_fake_engine(self)
         saved = (srv._ear["proc"], dict(srv._calls))
         self.addCleanup(lambda: (srv._ear.update(proc=saved[0]), srv._calls.update(saved[1])))
         self.proc = srv._ear["proc"] = StoppableProc()
@@ -572,22 +581,25 @@ class PauseIdleTests(unittest.TestCase):
 
     def test_clearing_a_pause_says_which_path_did_it(self):
         srv.PAUSED.touch()
-        with mock.patch.object(srv, "_metric") as metric:
-            srv._clear_pause("start_voice")
-            srv._clear_pause("start_voice")                      # nothing left to clear: no second line
-        metric.assert_called_once_with("pause_cleared", by="start_voice")
+        before = len(pc.read_jsonl(srv.METRICS))
+        pc.clear_pause(srv.HOME, "start_voice")
+        pc.clear_pause(srv.HOME, "start_voice")                  # nothing left to clear: no second line
+        logged = pc.read_jsonl(srv.METRICS)[before:]
+        self.assertEqual([(r["kind"], r["by"]) for r in logged], [("pause_cleared", "start_voice")])
         self.assertFalse(srv.PAUSED.exists())
 
     def test_menu_stop_and_idle_auto_off_are_told_apart(self):
         pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
         for why, want in (("idle", "auto_off"), (None, "menu_stop")):
             srv.PAUSED.touch()
-            with mock.patch.object(srv, "_metric") as metric, mock.patch.object(srv, "_stop_ear"):
+            before = len(pc.read_jsonl(srv.METRICS))
+            with mock.patch.object(srv, "_stop_ear"):
                 if why:
                     srv._auto_off(why)
                 else:
                     srv._auto_off("the user stopped voice from the menu", "menu_stop")
-            self.assertIn(mock.call("pause_cleared", by=want), metric.call_args_list)
+            logged = pc.read_jsonl(srv.METRICS)[before:]
+            self.assertIn(("pause_cleared", want), [(r["kind"], r.get("by")) for r in logged])
             pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
 
 
@@ -597,6 +609,7 @@ class AwaySilenceTests(unittest.TestCase):
     until Away ends, and then both clocks start fresh."""
 
     def setUp(self):
+        use_fake_engine(self)
         saved = (srv._ear["proc"], dict(srv._calls))
         self.addCleanup(lambda: (srv._ear.update(proc=saved[0]), srv._calls.update(saved[1])))
         self.addCleanup(lambda: pc.away_path(srv.HOME).unlink(missing_ok=True))

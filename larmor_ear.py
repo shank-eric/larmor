@@ -78,7 +78,7 @@ CTX = 64                          # v5 wants the previous 64 samples prepended
 HERE = Path(__file__).resolve().parent
 VAD_MODEL = os.getenv("LARMOR_VAD_MODEL", str(HERE / "models" / "silero_vad.onnx"))
 AUDIO_BIN = os.getenv("LARMOR_AUDIO_BIN", str(HERE / "native" / "larmor_audio"))
-ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")   # engine/larmor_engine.py
+ENGINE = pc.ENGINE_URL            # engine/larmor_engine.py
 OUT = Path(os.getenv("LARMOR_TURNS", os.path.expanduser("~/.larmor/turns.jsonl")))
 INFO = Path(os.path.expanduser("~/.larmor/ear.json"))
 PAUSED = Path(os.path.expanduser("~/.larmor/paused"))   # the user's pause toggle (menu bar)
@@ -622,25 +622,6 @@ class Msg:
         self.closed = False             # final status written
 
 
-def prune_cache(base=None, keep: int = pc.CACHE_KEEP):
-    """Keep only the newest `keep` messages' audio (by mtime), .pcm and .pcm.part alike."""
-    d = pc.spoken_dir(base)
-    found = []
-    try:
-        for p in d.iterdir():
-            try:
-                found.append((p.stat().st_mtime, p.name))
-            except OSError:
-                pass
-    except OSError:
-        return
-    for name in pc.cache_names_to_prune([n for _, n in sorted(found)], keep):
-        try:
-            (d / name).unlink()
-        except OSError:
-            pass
-
-
 class UserVoice:
     """Is a Mac-mic VAD segment open? The main loop sets it once per frame, the play loop and
     GET /state read it. `seg` counts segments. `other`: the segment's speaker windows already say
@@ -833,7 +814,7 @@ class Mouth:
                     msg.part.close()
                     msg.part = None
         if done:
-            prune_cache(self.base)
+            pc.prune_cache(self.base)
 
     def _line_done(self, line: Line):
         """A sentence finished playing (or was skipped after an engine error)."""

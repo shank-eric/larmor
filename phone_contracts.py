@@ -277,6 +277,8 @@ def latest_spoken(records: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]
     return max(merged, key=lambda r: r.get("wall") or 0)
 
 
+ENGINE_URL = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")   # engine/larmor_engine.py
+
 # ---------------------------------------------------------- audio cache ----
 CACHE_KEEP = 20
 PCM_EXT = ".pcm"
@@ -324,27 +326,18 @@ def cache_names_to_prune(names: Iterable[str], keep: int = CACHE_KEEP) -> List[s
 # --------------------------------------------------------- notify.jsonl ----
 N_WAITING = "waiting"            # a listen() wait in the voice-owner session
 N_SPEAK = "speak"                # a speak() line in the voice-owner session
-N_PERMISSION = "permission"      # Claude Code Notification hook: permission prompt
-N_IDLE_INPUT = "idle_input"      # Claude Code Notification hook: idle, waiting for input
-N_FINISHED = "finished"          # Stop hook, turn ran longer than finished_after_s
-NOTIFY_KINDS = (N_WAITING, N_SPEAK, N_PERMISSION, N_IDLE_INPUT, N_FINISHED)
+NOTIFY_KINDS = (N_WAITING, N_SPEAK)
 
 
 def notify_event(kind: str, session_id: Optional[str] = None, project: Optional[str] = None,
-                 wall: Optional[float] = None, msg_id: Optional[str] = None,
-                 text: Optional[str] = None) -> Dict[str, Any]:
-    """One notify.jsonl line. Hooks and the server only append; the bridge decides.
-
-    text is optional: the Notification hook's own message. It stays on the Mac and
-    only reaches the phone, encrypted, when notify.include_text is on."""
+                 wall: Optional[float] = None, msg_id: Optional[str] = None) -> Dict[str, Any]:
+    """One notify.jsonl line. The server only appends; the bridge decides."""
     if kind not in NOTIFY_KINDS:
         raise ContractError("bad kind: %r" % (kind,))
     ev = {"kind": kind, "session_id": session_id, "project": project,
           "wall": time.time() if wall is None else wall}
     if msg_id is not None:
         ev["msg_id"] = msg_id
-    if text:
-        ev["text"] = text
     return ev
 
 
@@ -412,6 +405,35 @@ def ear_info_path(base: Optional[Any] = None) -> Path:
 
 def session_path(base: Optional[Any] = None) -> Path:
     return home(base) / "session"
+
+
+def read_ear_port(base: Optional[Any] = None) -> Optional[int]:
+    """The ear's random control port from ear.json. None when no ear is running."""
+    data = read_json(ear_info_path(base))
+    try:
+        return int(data["port"])
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def prune_cache(base: Optional[Any] = None, keep: int = CACHE_KEEP) -> None:
+    """Keep only the newest `keep` messages' audio (by mtime), .pcm and .pcm.part alike.
+    The ear prunes as it writes; the bridge prunes at start to catch anything left over."""
+    d = spoken_dir(base)
+    found = []
+    try:
+        for p in d.iterdir():
+            try:
+                found.append((p.stat().st_mtime, p.name))
+            except OSError:
+                pass
+    except OSError:
+        return
+    for name in cache_names_to_prune([n for _, n in sorted(found)], keep):
+        try:
+            (d / name).unlink()
+        except OSError:
+            pass
 
 
 # ----------------------------------------------------------- file I/O ----
@@ -575,8 +597,7 @@ def default_config(base: Optional[Any] = None) -> Dict[str, Any]:
         "sink_port": DEFAULT_SINK_PORT,
         "keep_mac_mic": False,
         "open_mic": dict(OPEN_MIC_DEFAULTS),
-        "notify": {"include_text": False, "mac_idle_s": 120,
-                   "throttle_s": 60, "finished_after_s": 300},
+        "notify": {"include_text": False, "throttle_s": 60},
     }
 
 

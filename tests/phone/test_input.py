@@ -291,11 +291,11 @@ class TokenTests(unittest.TestCase):
 
     def test_read_ear_port(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(phone_input.read_ear_port(tmp))
+            self.assertIsNone(pc.read_ear_port(tmp))
             pc.write_json(pc.ear_info_path(tmp), {"port": 4242, "pid": 9})
-            self.assertEqual(phone_input.read_ear_port(tmp), 4242)
+            self.assertEqual(pc.read_ear_port(tmp), 4242)
             pc.ear_info_path(tmp).write_text("not json")
-            self.assertIsNone(phone_input.read_ear_port(tmp))
+            self.assertIsNone(pc.read_ear_port(tmp))
 
 
 if __name__ == "__main__":

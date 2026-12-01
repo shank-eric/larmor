@@ -1,4 +1,4 @@
-"""Speaker embeddings of Mac-mic turns, logged for building a voiceprint later. Log only.
+"""Speaker embeddings of Mac-mic turns: logged for building a voiceprint, and, with the gate on, used to drop TV and other voices.
 
 Stage 1 of speaker verification (see ClariFi notes/2026-10-23-larmor-speaker-verification.md):
 every Mac-mic turn the ear emits is embedded with WeSpeaker ResNet34 (VoxCeleb, CC-BY-4.0

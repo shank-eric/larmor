@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
-import os
 import re
 import time
 import weakref
@@ -26,7 +25,7 @@ from aiohttp import WSMsgType, web
 
 import phone_contracts as pc
 
-ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")
+ENGINE = pc.ENGINE_URL
 TAIL_POLL_S = 0.25          # spoken.jsonl and turns.jsonl
 STATE_POLL_S = 1.0          # paused, away, route, session
 ENGINE_POLL_S = 5.0
@@ -79,7 +78,7 @@ async def start(app: web.Application) -> None:
     each user turn as `turn`), and watches the state files and the engine (pushes `state`
     when anything changes)."""
     st = _st(app)
-    prune_cache(app["base"])
+    pc.prune_cache(app["base"])
     st.tasks = [asyncio.ensure_future(_follow(pc.spoken_log_path(app["base"]), _on_spoken, app)),
                 asyncio.ensure_future(_follow(pc.turns_log_path(app["base"]), _on_turn, app)),
                 asyncio.ensure_future(_watch(app))]
@@ -348,7 +347,7 @@ async def handle_stop(conn: Any, msg: Dict[str, Any]) -> None:
     if st.live is not None and st.live["conn"] is conn:
         st.live["muted"] = True
     await conn.send(pc.S_FLUSH)
-    port = _ear_port(conn.base)
+    port = pc.read_ear_port(conn.base)
     if port is None:
         return
     try:
@@ -394,14 +393,6 @@ async def _push_state(app: web.Application) -> None:
     st = _st(app)
     st.last_state = build_state(app)
     await _broadcast(app, pc.S_STATE, **st.last_state)
-
-
-def _ear_port(base: Optional[Any]) -> Optional[int]:
-    data = pc.read_json(pc.ear_info_path(base))
-    try:
-        return int(data["port"])
-    except (TypeError, KeyError, ValueError):
-        return None
 
 
 # ------------------------------------------------------------------ sink ----
@@ -482,26 +473,8 @@ def phone_connected(app: web.Application) -> bool:
     return any(c.authed and getattr(c, "visible", False) for c in app["conns"])
 
 
-def resynth_url(engine: str = "http://127.0.0.1:8160") -> str:
+def resynth_url(engine: str = ENGINE) -> str:
     """The engine's streaming TTS endpoint used for re-synthesis (24 kHz int16)."""
     return engine + "/speak_stream"
 
 
-def prune_cache(base: Optional[Any] = None) -> None:
-    """Deletes cache files beyond the newest pc.CACHE_KEEP messages, by mtime. The ear
-    prunes as it writes; this catches anything left from before."""
-    d = pc.spoken_dir(base)
-    found = []
-    try:
-        for p in d.iterdir():
-            try:
-                found.append((p.stat().st_mtime, p.name))
-            except OSError:
-                pass
-    except OSError:
-        return
-    for name in pc.cache_names_to_prune([n for _, n in sorted(found)]):
-        try:
-            (d / name).unlink()
-        except OSError:
-            pass

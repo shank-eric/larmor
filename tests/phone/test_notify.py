@@ -1,5 +1,5 @@
 """Notifications: Web Push encryption (RFC 8291), the VAPID header, the gates, throttle and
-tag, the sender against a local mock push endpoint, the notify.jsonl tail, and the hook.
+tag, the sender against a local mock push endpoint, and the notify.jsonl tail.
 
 Runs under both Pythons (3.9 bridge, 3.12 Larmor). Nothing here talks to a real push service.
 """
@@ -9,7 +9,6 @@ import json
 import os
 import ssl
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -39,7 +38,6 @@ phone_replies.ENGINE = "http://127.0.0.1:9"      # the state watcher never reach
 pn.ALLOW_INSECURE_ENDPOINTS = True               # the mock push endpoint is plain http on loopback
 LOG = []                                         # phone.log lines, kept here instead of stdout
 pn.log = lambda *parts: LOG.append(" ".join(str(p) for p in parts))
-HOOK = ROOT / "hooks" / "larmor_notify_hook.py"
 
 
 def b64d(text):
@@ -229,35 +227,9 @@ def ev(kind="waiting", session="s1", project="ClariFi", msg_id="m1", wall=None, 
 
 
 class GateTests(TempBase):
-    def idle(self, seconds):
-        return mock.patch.object(pn, "mac_idle_seconds", return_value=seconds)
-
-    def test_mac_active_blocks(self):
-        app = make_app(self.base)
-        with self.idle(5.0):
-            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
-
-    def test_mac_idle_allows(self):
-        app = make_app(self.base)
-        with self.idle(500.0):
-            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
-
-    def test_idle_threshold_comes_from_config(self):
-        app = make_app(self.base, notify={"mac_idle_s": 10})
-        with self.idle(11.0):
-            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
-        with self.idle(9.0):
-            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
-
-    def test_unknown_idle_time_still_notifies(self):
-        app = make_app(self.base)
-        with self.idle(None):
-            self.assertTrue(pn.should_notify(ev("permission"), app, time.time()))
-
-    def test_page_visible_blocks_even_when_mac_is_idle(self):
-        app = make_app(self.base, visible=True)
-        with self.idle(500.0):
-            self.assertFalse(pn.should_notify(ev("permission"), app, time.time()))
+    def test_page_visible_blocks(self):
+        app = make_app(self.base, away=True, visible=True)
+        self.assertFalse(pn.should_notify(ev(), app, time.time()))
 
     def test_visible_only_counts_authed_connections(self):
         app = make_app(self.base, conns=False)
@@ -269,19 +241,11 @@ class GateTests(TempBase):
     def test_voice_lines_and_waits_notify_only_in_away_mode(self):
         # Talking by voice leaves the keyboard and mouse alone, so the Mac looks idle.
         app = make_app(self.base)
-        with self.idle(500.0):
-            for kind in ("speak", "waiting"):
-                self.assertFalse(pn.should_notify(ev(kind), app, time.time()), kind)
-            for kind in ("permission", "idle_input", "finished"):
-                self.assertTrue(pn.should_notify(ev(kind), app, time.time()), kind)
+        for kind in ("speak", "waiting"):
+            self.assertFalse(pn.should_notify(ev(kind), app, time.time()), kind)
         pc.write_json(pc.away_path(self.base), pc.away_record(True))
         for kind in ("speak", "waiting"):
             self.assertTrue(pn.should_notify(ev(kind), app, time.time()), kind)
-
-    def test_away_skips_the_idle_gate(self):
-        app = make_app(self.base, away=True)
-        with mock.patch.object(pn, "mac_idle_seconds", side_effect=AssertionError("ioreg must not run")):
-            self.assertTrue(pn.should_notify(ev(), app, time.time()))
 
     def test_away_does_not_skip_the_visible_gate(self):
         app = make_app(self.base, away=True, visible=True)
@@ -300,36 +264,13 @@ class GateTests(TempBase):
         app = make_app(self.base)
         self.assertEqual(pn.block_reason(bad, app, time.time()), "kind")
         self.assertEqual(pn.block_reason(ev(wall=time.time() - 3600), app, time.time()), "stale")
-        with self.idle(5.0):
-            self.assertEqual(pn.block_reason(ev("permission"), app, time.time()), "mac active")
-        with self.idle(500.0):
-            self.assertEqual(pn.block_reason(ev(), app, time.time()), "not away")
+        self.assertEqual(pn.block_reason(ev(), app, time.time()), "not away")
         pn._st(app).last_sent["s1"] = time.time()
         self.assertEqual(pn.block_reason(ev(), app, time.time()), "throttled")
         app = make_app(self.base, away=True, visible=True)
         self.assertEqual(pn.block_reason(ev(), app, time.time()), "page visible")
         app = make_app(self.base, away=True, visible=False, conns=False)
         self.assertIsNone(pn.block_reason(ev(), app, time.time()))
-
-
-class IoregTests(unittest.TestCase):
-    SAMPLE = '''+-o IOHIDSystem  <class IOHIDSystem>
-    | {
-    |   "HIDIdleTime" = 5901886458
-    |   "HIDParameters" = {"HIDClickTime"=500000000}
-    | }'''
-
-    def test_parses_nanoseconds_to_seconds(self):
-        with mock.patch.object(pn, "_run_ioreg", return_value=self.SAMPLE):
-            self.assertAlmostEqual(pn.mac_idle_seconds(), 5.901886458)
-
-    def test_unknown_when_ioreg_fails_or_has_no_idle_line(self):
-        with mock.patch.object(pn, "_run_ioreg", side_effect=OSError("no ioreg")):
-            self.assertIsNone(pn.mac_idle_seconds())
-        with mock.patch.object(pn, "_run_ioreg", side_effect=subprocess.TimeoutExpired("ioreg", 3)):
-            self.assertIsNone(pn.mac_idle_seconds())
-        with mock.patch.object(pn, "_run_ioreg", return_value="nothing here"):
-            self.assertIsNone(pn.mac_idle_seconds())
 
 
 class ThrottleAndTagTests(TempBase):
@@ -352,7 +293,7 @@ class ThrottleAndTagTests(TempBase):
 
     def test_tag_is_stable_per_session_and_differs_between_sessions(self):
         a, b = ev(session="abc-123"), ev(session="def-456", kind="speak")
-        self.assertEqual(pn.tag_for(a), pn.tag_for(ev(session="abc-123", kind="finished")))
+        self.assertEqual(pn.tag_for(a), pn.tag_for(ev(session="abc-123", kind="speak")))
         self.assertNotEqual(pn.tag_for(a), pn.tag_for(b))
         self.assertEqual(pn.build_payload(a, pc.default_config(self.base))["tag"], pn.tag_for(a))
 
@@ -376,13 +317,6 @@ class PayloadTests(TempBase):
         text = pn.build_payload(ev(), config, self.base)["text"]
         self.assertEqual(len(text), 80)
         self.assertTrue(text.startswith("word word"))
-
-    def test_include_text_uses_a_hook_message_when_there_is_no_spoken_line(self):
-        config = pc.default_config(self.base)
-        config["notify"]["include_text"] = True
-        payload = pn.build_payload(ev("permission", msg_id=None, text="Claude needs permission"),
-                                   config, self.base)
-        self.assertEqual(payload["text"], "Claude needs permission")
 
 
 class SubscriptionTests(TempBase):
@@ -578,10 +512,6 @@ class SpeakAfterWaitTests(AioHTTPTestCase):
         self.assertTrue(await self.send("speak", msg_id="m2"))
         self.assertEqual(len(self.push.requests), 2)
 
-    async def test_a_speak_line_right_after_a_hook_alert_still_alerts(self):
-        self.assertTrue(await self.send("permission", msg_id=None))
-        self.assertTrue(await self.send("speak", msg_id="m2"))
-
     async def test_two_speak_lines_in_the_window_alert_once(self):
         self.assertTrue(await self.send("speak", msg_id="m1"))
         self.assertFalse(await self.send("speak", msg_id="m2"))
@@ -749,13 +679,6 @@ class FlowTests(AioHTTPTestCase):
         await self.settle()
         self.assertEqual(self.push.requests, [])
 
-    async def test_mac_active_without_away_gets_no_push(self):
-        pn.add_subscription(self.rx.subscription(self.push.url()), self.base)
-        with mock.patch.object(pn, "mac_idle_seconds", return_value=1.0):
-            self.write_event()
-            await self.settle()
-        self.assertEqual(self.push.requests, [])
-
 
 class TailTests(TempBase):
     def test_reads_only_new_complete_lines(self):
@@ -786,116 +709,11 @@ class TailTests(TempBase):
         self.assertEqual([e["msg_id"] for e in events], ["z"])
 
 
-class HookTests(TempBase):
-    def run_hook(self, payload, env=None):
-        full = dict(os.environ, LARMOR_HOME=str(self.base))
-        full.update(env or {})
-        proc = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload).encode(),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=full, timeout=20)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, b"")
-        return pc.read_jsonl(pc.notify_log_path(self.base))
-
-    def transcript(self, age_s, with_tool_results=True):
-        """A transcript whose last human prompt was age_s seconds ago."""
-        def stamp(sec):
-            return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - sec))
-        lines = [{"type": "user", "timestamp": stamp(age_s + 5000), "message": {"content": "older prompt"}},
-                 {"type": "user", "timestamp": stamp(age_s), "message": {"content": [{"type": "text", "text": "go"}]}}]
-        if with_tool_results:
-            lines += [{"type": "assistant", "timestamp": stamp(age_s - 10), "message": {"content": []}},
-                      {"type": "user", "timestamp": stamp(age_s - 5),
-                       "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
-                      {"type": "user", "timestamp": stamp(age_s - 4), "isSidechain": True,
-                       "message": {"content": "sub-agent prompt"}}]
-        path = self.base / "t.jsonl"
-        path.write_text("\n".join(json.dumps(x) for x in lines) + "\nbroken line\n")
-        return str(path)
-
-    def test_permission_notification_appends_an_event(self):
-        events = self.run_hook({"hook_event_name": "Notification", "session_id": "s1",
-                                "cwd": "/Users/eric/Development/ClariFi",
-                                "message": "Claude needs your permission to use Bash",
-                                "notification_type": "permission_prompt"})
-        self.assertEqual(len(events), 1)
-        e = events[0]
-        self.assertEqual((e["kind"], e["session_id"], e["project"]), ("permission", "s1", "ClariFi"))
-        self.assertEqual(e["text"], "Claude needs your permission to use Bash")
-        self.assertAlmostEqual(e["wall"], time.time(), delta=30)
-
-    def test_permission_is_recognized_from_the_message_alone(self):
-        events = self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "cwd": "/a/b",
-                                "message": "Claude needs your permission to use Edit"})
-        self.assertEqual(events[0]["kind"], "permission")
-
-    def test_idle_notification_becomes_idle_input(self):
-        events = self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "cwd": "/a/b",
-                                "message": "Claude is waiting for your input", "notification_type": "idle_prompt"})
-        self.assertEqual(events[0]["kind"], "idle_input")
-
-    def test_other_notifications_are_ignored(self):
-        events = self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "cwd": "/a/b",
-                                "message": "Signed in", "notification_type": "auth_success"})
-        self.assertEqual(events, [])
-
-    def test_stop_after_a_long_turn_appends_finished(self):
-        events = self.run_hook({"hook_event_name": "Stop", "session_id": "s1", "cwd": "/a/ClariFi",
-                                "transcript_path": self.transcript(age_s=900)})
-        self.assertEqual([(e["kind"], e["project"]) for e in events], [("finished", "ClariFi")])
-
-    def test_stop_after_a_short_turn_appends_nothing(self):
-        self.assertEqual(self.run_hook({"hook_event_name": "Stop", "session_id": "s1", "cwd": "/a/b",
-                                        "transcript_path": self.transcript(age_s=30)}), [])
-
-    def test_finished_after_s_comes_from_phone_json_and_env(self):
-        pc.write_json(pc.config_path(self.base), {"notify": {"finished_after_s": 10}})
-        payload = {"hook_event_name": "Stop", "session_id": "s1", "cwd": "/a/b",
-                   "transcript_path": self.transcript(age_s=60)}
-        self.assertEqual(len(self.run_hook(payload)), 1)
-        pc.notify_log_path(self.base).unlink()
-        self.assertEqual(self.run_hook(payload, env={"LARMOR_PHONE_NOTIFY_FINISHED_AFTER_S": "600"}), [])
-
-    def test_stop_hook_active_and_voice_owner_are_skipped(self):
-        payload = {"hook_event_name": "Stop", "session_id": "s1", "cwd": "/a/b",
-                   "transcript_path": self.transcript(age_s=900)}
-        self.assertEqual(self.run_hook(dict(payload, stop_hook_active=True)), [])
-        pc.write_json(pc.session_path(self.base), {"on": True, "session_id": "s1"})
-        self.assertEqual(self.run_hook(payload), [])
-        self.assertEqual(len(self.run_hook(dict(payload, session_id="other"))), 1)
-
-    def test_bad_input_never_fails_the_hook(self):
-        for raw in (b"", b"not json", b"[1]", b'{"hook_event_name":"Stop","transcript_path":"/nope"}'):
-            proc = subprocess.run([sys.executable, str(HOOK)], input=raw, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=dict(os.environ, LARMOR_HOME=str(self.base)),
-                                  timeout=20)
-            self.assertEqual(proc.returncode, 0)
-        self.assertEqual(pc.read_jsonl(pc.notify_log_path(self.base)), [])
-
-    def test_unwritable_home_never_fails_the_hook(self):
-        blocker = self.base / "file"
-        blocker.write_text("x")
-        proc = subprocess.run([sys.executable, str(HOOK)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              input=json.dumps({"hook_event_name": "Notification", "session_id": "s",
-                                                "cwd": "/a/b", "message": "needs permission"}).encode(),
-                              env=dict(os.environ, LARMOR_HOME=str(blocker / "sub")), timeout=20)
-        self.assertEqual(proc.returncode, 0)
-
-    def test_hook_is_fast(self):
-        start = time.time()
-        self.run_hook({"hook_event_name": "Notification", "session_id": "s", "cwd": "/a/b",
-                       "message": "needs permission"})
-        self.assertLess(time.time() - start, 1.5)
-
-
 class ContractTests(unittest.TestCase):
     def test_visible_is_in_both_contracts_files(self):
         self.assertIn(pc.C_VISIBLE, pc.CLIENT_TYPES)
         self.assertEqual(pc.parse_client_msg(pc.encode_msg(pc.C_VISIBLE, on=True))["on"], True)
         self.assertIn('C_VISIBLE: "visible"', (ROOT / "phone" / "contracts.js").read_text())
-
-    def test_notify_event_text_is_optional(self):
-        self.assertNotIn("text", pc.notify_event(pc.N_WAITING))
-        self.assertEqual(pc.notify_event(pc.N_PERMISSION, text="hi")["text"], "hi")
 
 
 if __name__ == "__main__":

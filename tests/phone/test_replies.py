@@ -439,7 +439,7 @@ class PruneTests(unittest.TestCase):
                     p = d / ("x%02d%s" % (i, ext))
                     p.write_bytes(b"")
                     os.utime(str(p), (now - 100 + i, now - 100 + i))
-            phone_replies.prune_cache(tmp)
+            pc.prune_cache(tmp)
             ids = {n.split(".")[0] for n in os.listdir(str(d))}
             self.assertEqual(ids, {"x%02d" % i for i in range(5, 25)})
 

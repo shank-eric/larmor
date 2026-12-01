@@ -110,7 +110,7 @@ class RecordTests(TempBase):
         self.assertEqual(pc.last_turn_wall(self.base), 200.0)
 
     def test_notify_event(self):
-        ev = pc.notify_event(pc.N_FINISHED, session_id="s", project="p", msg_id="m")
+        ev = pc.notify_event(pc.N_SPEAK, session_id="s", project="p", msg_id="m")
         self.assertEqual(ev["msg_id"], "m")
         self.assertNotIn("msg_id", pc.notify_event(pc.N_WAITING))
         with self.assertRaises(pc.ContractError):
@@ -188,15 +188,14 @@ class ConfigTests(TempBase):
         self.assertEqual(cfg["port"], 8443)
         self.assertEqual(cfg["sink_port"], 8171)
         self.assertEqual(cfg["cert"], str(self.base / "phone.pem"))
-        self.assertEqual(cfg["notify"], {"include_text": False, "mac_idle_s": 120,
-                                         "throttle_s": 60, "finished_after_s": 300})
+        self.assertEqual(cfg["notify"], {"include_text": False, "throttle_s": 60})
 
     def test_file_then_env(self):
         pc.write_json(pc.config_path(self.base), {"port": 9000, "notify": {"throttle_s": 30}})
         cfg = pc.load_config(self.base, env={})
         self.assertEqual(cfg["port"], 9000)
         self.assertEqual(cfg["notify"]["throttle_s"], 30)
-        self.assertEqual(cfg["notify"]["mac_idle_s"], 120)
+        self.assertEqual(cfg["notify"]["include_text"], False)
         cfg = pc.load_config(self.base, env={"LARMOR_PHONE_PORT": "9100",
                                               "LARMOR_PHONE_NOTIFY_INCLUDE_TEXT": "true",
                                               "LARMOR_PHONE_BIND": "127.0.0.1"})

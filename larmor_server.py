@@ -36,7 +36,6 @@ TURNS = HOME / "turns.jsonl"
 TURNS.touch()
 SESSION = HOME / "session"          # voice mode on/off + who owns the mic; read by the hooks
 METRICS = HOME / "metrics.jsonl"
-EAR_INFO = HOME / "ear.json"
 # Newest turn already handed to the agent, by listen() or by the heard hook (which
 # delivers speech mid-work at tool boundaries). Shared so nothing arrives twice.
 DELIVERED = HOME / "delivered_until"
@@ -63,7 +62,7 @@ AWAY_NO_BRIDGE_NOTE = ("; but the phone bridge didn't start within {s:.0f} s (is
 AWAY_UNPAIRED_NOTE = ("not switched: the user's phone isn't paired yet, so voice stays on the Mac. "
                       "Tell them to pair it from the menu bar.")
 EAR_SCRIPT = str(Path(__file__).resolve().parent / "larmor_ear.py")
-ENGINE = os.getenv("LARMOR_ENGINE_URL", "http://127.0.0.1:8160")
+ENGINE = pc.ENGINE_URL
 
 POLL_S = 0.02                       # 20 ms: the transport should never be the bottleneck
 # A mic claim is a lease, not a lock: sessions get abandoned (escape, closed terminal)
@@ -317,10 +316,10 @@ def _ear_alive() -> bool:
 
 def _ear_port() -> int:
     for _ in range(100):                         # the ear writes its port once audio is up
-        try:
-            return int(json.loads(EAR_INFO.read_text())["port"])
-        except (OSError, ValueError, KeyError):
-            time.sleep(0.1)
+        port = pc.read_ear_port(HOME)
+        if port is not None:
+            return port
+        time.sleep(0.1)
     raise RuntimeError("ear control port not available")
 
 
@@ -360,14 +359,6 @@ def _stop_ear() -> None:
     _ear["proc"] = None
 
 
-def _clear_pause(by: str) -> None:
-    """Remove the user's pause, and say in metrics.jsonl which path did it (a pause that
-    vanishes while the user is away from the desk needs a name to chase)."""
-    if PAUSED.exists():
-        PAUSED.unlink(missing_ok=True)
-        _metric("pause_cleared", by=by)
-
-
 def _clear_away(by: str) -> None:
     """Turn Away off because the voice session ended (set_away(False) minus the wait for
     the ear, which is stopping anyway), so the next session starts on the Mac."""
@@ -381,7 +372,7 @@ def _auto_off(why: str, pause_by: str = "auto_off") -> None:
     ours = _read_session().get("owner") == OWNER
     if ours:
         _write_session({"on": False, "since": time.time()})
-        _clear_pause(pause_by)                   # a pause belongs to the voice that ended
+        pc.clear_pause(HOME, pause_by)  # a pause belongs to the voice that ended
     _stop_ear()
     if ours:
         _clear_away(pause_by)                    # so does Away, but only once the ear is down:
@@ -592,7 +583,7 @@ def start_voice() -> str:
         return (f"another agent is actively in voice mode (last heard {idle}s ago). "
                 f"End voice mode there first, or if that session is gone, wait "
                 f"{int(LEASE_S)}s and try again.")
-    _clear_pause("start_voice")                  # asking to talk ends a pause
+    pc.clear_pause(HOME, "start_voice")  # asking to talk ends a pause
     try:
         st = requests.get(f"{ENGINE}/health", timeout=2).json().get("state")
         if st in ("unloaded", "loading"):
@@ -640,7 +631,7 @@ def end_voice() -> str:
     ours = owner in (None, OWNER) or not _pid_alive(owner)   # else a live agent holds it: leave it on
     if ours:
         _write_session({"on": False, "since": time.time()})
-        _clear_pause("end_voice")                # so the menu doesn't keep saying "paused"
+        pc.clear_pause(HOME, "end_voice")  # so the menu doesn't keep saying "paused"
     _stop_ear()
     if ours:
         _clear_away("end_voice")                 # after the ear is down, so it can't reopen the Mac mic

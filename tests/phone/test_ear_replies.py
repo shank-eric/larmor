@@ -226,6 +226,27 @@ class MouthTests(Base):
         self.assertGreaterEqual(extra, int(0.25 * 24000), "the flushed tail plus REWIND_S replays")
         self.assertEqual(self.status("m4")["status"], pc.ST_SPOKEN)
 
+    def test_pause_at_a_sentence_boundary_replays_the_previous_sentence_too(self):
+        """Pause just after the second sentence starts: the speaker held about LEAD_S of audio, most
+        of it the end of sentence one, so the replay must reach back across the boundary."""
+        sink = FakeSink()
+        m = self.mouth(sink)
+        m.say("First one. Second one.", msg_id="m5")
+        self.wait(lambda: sink.samples() >= int(0.4 * 24000))     # 0.3 s of one, a little of two
+        m.pause()
+        time.sleep(0.1)                                           # a chunk caught mid-hand-over lands first
+        handed = sink.samples()
+        in_second = handed - int(SENTENCE_S * 24000)
+        self.assertLess(in_second, int(SENTENCE_S * 24000), "paused inside sentence two")
+        time.sleep(0.2)
+        self.assertEqual(sink.samples(), handed, "nothing plays while paused")
+        m.resume()
+        self.done(m, "m5")
+        replayed = sink.samples() - 2 * int(SENTENCE_S * 24000)
+        self.assertGreater(replayed, in_second + int(0.1 * 24000), "the replay includes sentence one's tail")
+        self.assertLessEqual(replayed, handed)
+        self.assertEqual(self.status("m5")["status"], pc.ST_SPOKEN)
+
     def test_sink_switch_per_message(self):
         mac, phone = FakeSink(rate=48000, phone=False), FakeSink()
         m = self.mouth(mac)

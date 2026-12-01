@@ -169,6 +169,18 @@ def _loading() -> bool:
     return _engine_state() in ("unloaded", "loading")
 
 
+def _write_session(data: dict) -> None:
+    """Replace the session file whole (temp + rename): the hooks json.loads it and exit 0
+    on a bad read, so a truncate-then-write could end a voice turn silently."""
+    tmp = SESSION.with_name("session.%d.%d.tmp" % (os.getpid(), threading.get_ident()))
+    try:
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, SESSION)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _touch(field: str) -> None:
     s = _read_session()
     if not s.get("on"):
@@ -368,7 +380,7 @@ def _auto_off(why: str, pause_by: str = "auto_off") -> None:
     """end_voice() on the agent's behalf; only flips the session if it's still ours."""
     ours = _read_session().get("owner") == OWNER
     if ours:
-        SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
+        _write_session({"on": False, "since": time.time()})
         _clear_pause(pause_by)                   # a pause belongs to the voice that ended
     _stop_ear()
     if ours:
@@ -512,7 +524,10 @@ def _speak(text: str, msg_id: str | None = None) -> str:
                           timeout=5)
     except Exception as e:  # noqa: BLE001
         return f"speak failed: {e}"
-    body = r.json()
+    try:
+        body = r.json()
+    except ValueError as e:
+        return f"speak failed: {e}"
     if body.get("paused"):
         _record_spoken(text, pc.ST_NOT_SPOKEN_PAUSED, msg_id)
         return PAUSED_NOTE + _heard_while_working()
@@ -588,8 +603,8 @@ def start_voice() -> str:
     except Exception:  # noqa: BLE001
         return "the Larmor engine isn't running: start the Larmor menu-bar app"
     # seed both stamps: a fresh session hasn't failed to listen yet
-    SESSION.write_text(json.dumps({"on": True, "since": now, "owner": OWNER,
-                                   "last_listen": now, "last_speak": now}))
+    _write_session({"on": True, "since": now, "owner": OWNER,
+                    "last_listen": now, "last_speak": now})
     _state["buffered"].clear()
     _skip_turns()
     _state["was_away"] = False
@@ -621,13 +636,17 @@ def _wait_quiet(max_s: float) -> None:
 def end_voice() -> str:
     """Leave voice mode. Call when the user says stop / that's all / exit voice."""
     _wait_quiet(10)
-    SESSION.write_text(json.dumps({"on": False, "since": time.time()}))
-    _clear_pause("end_voice")                    # so the menu doesn't keep saying "paused"
+    owner = _read_session().get("owner")         # no lease takeover here (that is start_voice's):
+    ours = owner in (None, OWNER) or not _pid_alive(owner)   # else a live agent holds it: leave it on
+    if ours:
+        _write_session({"on": False, "since": time.time()})
+        _clear_pause("end_voice")                # so the menu doesn't keep saying "paused"
     _stop_ear()
-    _clear_away("end_voice")                     # after the ear is down, so it can't reopen the Mac mic
+    if ours:
+        _clear_away("end_voice")                 # after the ear is down, so it can't reopen the Mac mic
     _calls["off_why"] = None
     _metric("voice_end")
-    return "voice mode OFF"
+    return "voice mode OFF" if ours else "voice mode left ON: another agent holds it"
 
 
 @mcp.tool()

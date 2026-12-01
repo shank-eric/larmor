@@ -320,6 +320,54 @@ class SpeakTests(unittest.TestCase):
         srv._auto_off("test")
         self.assertTrue(pc.away_path(self.home).exists())
 
+    # ---- the session file is replaced whole, and only its owner ends it ----
+    def test_session_writes_go_through_os_replace(self):
+        srv._ear["proc"] = None
+        with mock.patch.object(srv, "_wait_quiet", lambda s: None), \
+             mock.patch.object(srv, "_start_ear", lambda: None), \
+             mock.patch.object(srv, "_idle_watch", lambda: None), \
+             mock.patch.object(srv.requests, "get") as get:
+            get.return_value.json.return_value = {"state": "ready"}
+            for name, call in (("start_voice", srv.start_voice), ("end_voice", srv.end_voice),
+                               ("_auto_off", lambda: srv._auto_off("test"))):
+                pc.write_json(srv.SESSION, {"on": True, "owner": srv.OWNER})
+                real = os.replace
+                with mock.patch.object(srv.os, "replace", wraps=real) as rep:
+                    call()
+                self.assertIn(srv.SESSION, [c.args[1] for c in rep.call_args_list], name)
+        self.assertEqual([p.name for p in srv.SESSION.parent.glob("session.*.tmp")], [])
+
+    def test_end_voice_from_a_non_owner_leaves_the_live_owners_session_on(self):
+        srv._ear["proc"] = None
+        owner = os.getppid()                      # another live process
+        pc.write_json(srv.SESSION, {"on": True, "owner": owner, "last_listen": time.time()})
+        self.away()
+        with mock.patch.object(srv, "_wait_quiet", lambda s: None):
+            srv.end_voice()
+        data = srv._read_session()
+        self.assertEqual((data["on"], data["owner"]), (True, owner))
+        self.assertTrue(pc.away_path(self.home).exists())
+
+    def test_end_voice_from_a_non_owner_ignores_the_owners_idle_lease(self):
+        srv._ear["proc"] = None
+        owner = os.getppid()                      # another live process, idle past the lease
+        pc.write_json(srv.SESSION, {"on": True, "owner": owner,
+                                    "last_listen": time.time() - srv.LEASE_S - 60})
+        self.away()
+        srv.PAUSED.write_text("")
+        with mock.patch.object(srv, "_wait_quiet", lambda s: None):
+            self.assertIn("left ON", srv.end_voice())
+        data = srv._read_session()
+        self.assertEqual((data["on"], data["owner"]), (True, owner))
+        self.assertTrue(srv.PAUSED.exists())
+        self.assertTrue(pc.away_path(self.home).exists())
+
+    def test_speak_says_speak_failed_on_a_non_json_reply(self):
+        resp = mock.Mock()
+        resp.json.side_effect = ValueError("not json")
+        with mock.patch.object(srv.requests, "post", return_value=resp):
+            self.assertTrue(srv.speak("Hello.").startswith("speak failed"))
+
     # ---- notify.jsonl (stage C): the server only appends, the bridge decides ----
     def notify_lines(self):
         return pc.read_jsonl(pc.notify_log_path(self.home))

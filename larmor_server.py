@@ -592,6 +592,11 @@ def start_voice() -> str:
     return "voice mode ON — end every turn with listen(); call end_voice() to exit"
 
 
+# A goodbye line can be held up to the ear's HOLD_MAX_S (20 s) before it plays, and a held
+# line reports speaking; the drain covers that hold plus the line.
+END_DRAIN_S = 30
+
+
 def _wait_quiet(max_s: float) -> None:
     """Let the ear finish what it's saying (speak() returns before the audio plays),
     so stopping it doesn't cut off the last line. Gives up after max_s."""
@@ -609,7 +614,7 @@ def _wait_quiet(max_s: float) -> None:
 @mcp.tool()
 def end_voice() -> str:
     """Leave voice mode. Call when the user says stop / that's all / exit voice."""
-    _wait_quiet(10)
+    _wait_quiet(END_DRAIN_S)
     owner = _read_session().get("owner")         # no lease takeover here (that is start_voice's):
     ours = owner in (None, OWNER) or not _pid_alive(owner)   # else a live agent holds it: leave it on
     if ours:

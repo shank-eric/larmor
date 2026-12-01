@@ -105,15 +105,18 @@ class HoldTests(replies.Base if replies is not None else unittest.TestCase):
         self.assertIn("cap", line)
         self.assertEqual(self.voice.released, self.voice.seg)
 
-    def test_the_cap_is_8_s(self):
+    def test_the_cap_is_20_s(self):
         """Hold a line over a segment that never closes, on a clock the test moves: still held just
         under the cap, started once the clock passes it."""
-        self.assertEqual(ear.HOLD_MAX_S, 8.0)
+        self.assertEqual(ear.HOLD_MAX_S, 20.0)
         now = [0.0]
         self.mouth.clock = lambda: now[0]
         self.voice.set(True)
         self.mouth.say("One here.", msg_id="m1")
         self.wait(lambda: self.mouth.holding)
+        now[0] = 8.1                        # the old 8 s cap no longer starts it
+        time.sleep(0.2)
+        self.assertTrue(self.mouth.holding, "still held past 8 s")
         now[0] = ear.HOLD_MAX_S - 0.1
         time.sleep(0.2)                     # several 20 ms polls of the hold loop
         self.assertTrue(self.mouth.holding, "held until the cap")

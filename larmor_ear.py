@@ -103,7 +103,7 @@ PROBE_AFTER_S = 0.30              # a paused blip that's gone quiet this long ge
 REWIND_S = 0.30                   # resume a little before the pause point
 # A queued line waits to start while the user's Mac-mic segment is open (UserVoice), at most
 # this long, so a TV that never pauses can't hold a line forever. Once per segment.
-HOLD_MAX_S = 8.0
+HOLD_MAX_S = 20.0
 BACKCHANNEL = {"mm", "mmm", "hmm", "mhm", "mm-hmm", "mmhmm", "uh-huh", "uh", "um", "yeah", "yes",
                "yep", "ok", "okay", "right", "sure", "cool", "nice", "got it", "i see", "sorry",
                "ah", "oh", "huh", "hm", "aha", "great", "alright", "all right"}

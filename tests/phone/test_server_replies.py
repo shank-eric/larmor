@@ -171,6 +171,28 @@ class SpeakTests(unittest.TestCase):
         self.assertEqual((data["on"], data["owner"]), (True, owner))
         self.assertTrue(srv.PAUSED.exists())
 
+    def test_end_voice_waits_past_the_ear_hold_cap_for_a_speaking_ear(self):
+        self.assertGreaterEqual(srv.END_DRAIN_S, ear.HOLD_MAX_S + 5)
+        now = [1000.0]
+        polls = []
+
+        def sleep(s):
+            now[0] += s
+
+        class Speaking:
+            def json(self):
+                polls.append(now[0])
+                return {"speaking": True}
+
+        with mock.patch.object(srv.time, "time", lambda: now[0]), \
+                mock.patch.object(srv.time, "sleep", sleep), \
+                mock.patch.object(srv, "_ear_alive", lambda: True), \
+                mock.patch.object(srv, "_ear_port", lambda: 1), \
+                mock.patch.object(srv.requests, "get", lambda *a, **k: Speaking()), \
+                mock.patch.object(srv, "_stop_ear"):
+            srv.end_voice()
+        self.assertGreater(polls[-1] - polls[0], ear.HOLD_MAX_S)
+
     def test_speak_says_speak_failed_on_a_non_json_reply(self):
         resp = mock.Mock()
         resp.json.side_effect = ValueError("not json")

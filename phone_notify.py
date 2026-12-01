@@ -360,7 +360,7 @@ def _spoken_text(event: Dict[str, Any], base: Optional[Any]) -> str:
         return str(event["text"])
     msg_id = event.get("msg_id")
     if msg_id:
-        rec = pc.last_by_id(pc.read_jsonl(pc.spoken_log_path(base))).get(msg_id)
+        rec = pc.find_spoken(pc.spoken_log_path(base), msg_id)
         if rec:
             return str(rec.get("text") or "")
     return ""

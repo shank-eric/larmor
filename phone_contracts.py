@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -457,6 +458,53 @@ def read_jsonl(path: Any) -> List[Dict[str, Any]]:
         if isinstance(rec, dict):
             out.append(rec)
     return out
+
+
+SPOKEN_TAIL_BYTES = 256 * 1024   # spoken.jsonl only grows; the page and Play need its recent end
+
+
+def read_jsonl_tail(path: Any, max_bytes: int = SPOKEN_TAIL_BYTES) -> List[Dict[str, Any]]:
+    """Parseable lines from the last `max_bytes` of the file (a cut first line is dropped);
+    broken lines are skipped. Reads the whole file only when it is no longer than that."""
+    try:
+        with open(str(path), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            f.seek(max(0, start - 1))
+            data = f.read()
+    except OSError:
+        return []
+    if start:
+        # data begins with the byte before `start`: if that is a newline the first line is
+        # whole; otherwise it is cut, so drop it.
+        data = data[1:] if data[:1] == b"\n" else data.partition(b"\n")[2]
+    lines = data.splitlines()
+    out: List[Dict[str, Any]] = []
+    for line in lines:
+        try:
+            rec = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def find_spoken(path: Any, msg_id: str) -> Optional[Dict[str, Any]]:
+    """The last spoken.jsonl record for msg_id: searches the tail, doubling it until the id is
+    found or the whole file has been read."""
+    size, window = 0, SPOKEN_TAIL_BYTES
+    try:
+        size = os.path.getsize(str(path))
+    except OSError:
+        return None
+    while True:
+        last = window >= size
+        # the last pass reads from offset 0, so a file that grew since getsize is still covered
+        rec = last_by_id(read_jsonl_tail(path, sys.maxsize if last else window)).get(msg_id)
+        if rec is not None or last:
+            return rec
+        window *= 2
 
 
 TURN_TAIL_BYTES = 256 * 1024     # turns.jsonl is long; the last turn is near its end

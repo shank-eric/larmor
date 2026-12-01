@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -87,7 +88,7 @@ class RepliesBase(AioHTTPTestCase):
 
     async def audio(self, ws):
         """audio_start, the frames, audio_end. Returns (start, pcm)."""
-        start = await self.expect(ws, pc.S_AUDIO_START)
+        start = await self.expect(ws, pc.S_AUDIO_START, skip=(pc.S_STATE, pc.S_MESSAGE))
         pcm = b""
         while True:
             m = await ws.receive(timeout=5)
@@ -95,7 +96,7 @@ class RepliesBase(AioHTTPTestCase):
                 pcm += m.data
                 continue
             msg = json.loads(m.data)
-            if msg["type"] == pc.S_STATE:
+            if msg["type"] in (pc.S_STATE, pc.S_MESSAGE):
                 continue
             self.assertEqual(msg["type"], pc.S_AUDIO_END)
             return start, pcm
@@ -103,6 +104,12 @@ class RepliesBase(AioHTTPTestCase):
     def record(self, msg_id, text, status, wall):
         pc.append_jsonl(pc.spoken_log_path(self.base),
                         pc.spoken_record(msg_id, text, status, wall=wall, project="ClariFi"))
+
+    def big_log(self, size):
+        """Pad spoken.jsonl to about `size` bytes with old filler lines."""
+        line = json.dumps(pc.spoken_record("f", "x" * 100, pc.ST_SPOKEN, wall=0.5, project="p")) + "\n"
+        with open(str(pc.spoken_log_path(self.base)), "a") as f:
+            f.write(line * (size // len(line)))
 
 
 class SnapshotTests(RepliesBase):
@@ -149,6 +156,15 @@ class SnapshotTests(RepliesBase):
         self.assertEqual([line["id"] for line in snap["lines"]], ["b", "c"])
         self.assertEqual(snap["last_turn"], 15.0)
         self.assertEqual(snap["last"]["id"], "c")
+
+    async def test_snapshot_reads_only_the_tail_of_a_huge_spoken_log(self):
+        self.big_log(20 * 1024 * 1024)
+        self.record("z1", "Recent one.", pc.ST_SPOKEN, 9e9)
+        self.record("z2", "Recent two.", pc.ST_SPOKEN, 9e9 + 1)
+        with mock.patch.object(pc, "read_jsonl", side_effect=AssertionError("whole-file read")):
+            _, snap = await self.phone()
+        self.assertEqual(snap["last"]["id"], "z2")
+        self.assertEqual([line["id"] for line in snap["lines"]][-2:], ["z1", "z2"])
 
     async def test_snapshot_keeps_the_latest_line_when_nothing_is_newer_than_the_turn(self):
         self.record("a", "Before.", pc.ST_SPOKEN, 10.0)
@@ -284,6 +300,23 @@ class VisibilityTests(RepliesBase):
 
 
 class PlayTests(RepliesBase):
+    async def test_play_finds_a_recent_message_in_a_huge_log_without_a_whole_read(self):
+        self.big_log(20 * 1024 * 1024)
+        self.record("m9", "Recent. Words.", pc.ST_SPOKEN, 9e9)
+        ws, _ = await self.phone()
+        with mock.patch.object(pc, "read_jsonl", side_effect=AssertionError("whole-file read")):
+            await ws.send_str(pc.encode_msg(pc.C_PLAY, msg_id="m9"))
+            await self.audio(ws)
+        self.assertEqual(self.engine.texts, ["Recent.", "Words."])
+
+    async def test_play_widens_the_search_for_an_old_message(self):
+        self.record("old", "Old one.", pc.ST_SPOKEN, 1.0)
+        self.big_log(pc.SPOKEN_TAIL_BYTES * 3)
+        ws, _ = await self.phone()
+        await ws.send_str(pc.encode_msg(pc.C_PLAY, msg_id="old"))
+        await self.audio(ws)
+        self.assertEqual(self.engine.texts, ["Old one."])
+
     async def test_play_from_a_complete_cache(self):
         self.record("m1", "Cached.", pc.ST_SPOKEN, 10.0)
         cached = sine(0.5)

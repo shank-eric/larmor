@@ -4,6 +4,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -160,6 +161,25 @@ class PathTests(TempBase):
         finally:
             if old is not None:
                 os.environ["LARMOR_HOME"] = old
+
+
+class TailReadTests(TempBase):
+    def test_tail_keeps_a_whole_first_line_when_the_seek_lands_on_a_line_start(self):
+        path = self.base / "spoken.jsonl"
+        a, b = '{"id": "a"}\n', '{"id": "b"}\n'
+        path.write_text(a + b)
+        self.assertEqual(pc.read_jsonl_tail(path, len(b)), [{"id": "b"}])        # starts on b
+        self.assertEqual(pc.read_jsonl_tail(path, len(b) + 1), [{"id": "b"}])    # starts at a's newline
+        self.assertEqual(pc.read_jsonl_tail(path, len(b) - 3), [])               # starts inside b
+        self.assertEqual(pc.read_jsonl_tail(path, 10_000), [{"id": "a"}, {"id": "b"}])
+
+    def test_find_spoken_final_pass_covers_a_file_that_grew_after_getsize(self):
+        path = self.base / "spoken.jsonl"
+        filler = '{"id": "x", "pad": "%s"}\n' % ("p" * 1000)
+        path.write_text('{"id": "first"}\n' + filler * (pc.SPOKEN_TAIL_BYTES // len(filler) + 2))
+        stale = lambda _p: 100          # the size seen before other writers appended
+        with mock.patch.object(pc.os.path, "getsize", stale):
+            self.assertEqual(pc.find_spoken(path, "first"), {"id": "first"})
 
 
 class ConfigTests(TempBase):

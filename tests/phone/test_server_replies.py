@@ -162,6 +162,7 @@ class SpeakTests(unittest.TestCase):
         self.assertEqual(self.mac.samples(), 0)
 
     def test_away_with_a_hidden_phone_page_saves_notifies_and_plays_nothing(self):
+        self.pair()
         # The bridge reports a hidden (locked) page as "not connected", so the ear refuses.
         self.away()
         self.audio.state = "away"
@@ -323,7 +324,11 @@ class SpeakTests(unittest.TestCase):
     def notify_lines(self):
         return pc.read_jsonl(pc.notify_log_path(self.home))
 
+    def pair(self):
+        pc.save_secrets({**pc.load_secrets(self.home), "token_hash": "h"}, self.home)
+
     def test_notify_event_appends_a_contract_line(self):
+        self.pair()
         srv._notify_event("waiting")
         srv._notify_event("speak", msg_id="m1")
         first, second = self.notify_lines()
@@ -337,6 +342,7 @@ class SpeakTests(unittest.TestCase):
         srv._notify_event("waiting")
 
     def test_speak_appends_a_speak_event_with_the_message_id(self):
+        self.pair()
         srv.speak("Hello there.")
         events = self.notify_lines()
         _, recs = self.statuses()
@@ -344,20 +350,37 @@ class SpeakTests(unittest.TestCase):
         self.assertEqual(events[0]["msg_id"], recs[0]["id"])
 
     def test_not_spoken_away_lines_still_append_a_speak_event(self):
+        self.pair()
         self.away()
         srv.speak("Are you there?")
         self.assertEqual(self.statuses()[0][-1][1], pc.ST_NOT_SPOKEN_AWAY)
         self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
 
     def test_paused_and_loading_lines_append_a_speak_event(self):
+        self.pair()
         pc.paused_path(self.home).touch()
         srv.speak("Hi.")
         self.assertEqual([e["kind"] for e in self.notify_lines()], ["speak"])
 
     def test_listen_appends_a_waiting_event(self):
+        self.pair()
         with mock.patch.object(srv, "_listen", return_value="(silence)"):
             srv.listen(timeout_s=0.1)
         self.assertEqual([e["kind"] for e in self.notify_lines()], ["waiting"])
+
+    def test_unpaired_listen_and_speak_append_nothing_to_notify(self):
+        with mock.patch.object(srv, "_listen", return_value="(silence)"):
+            srv.listen(timeout_s=0.1)
+        srv.speak("Hello there.")
+        self.assertFalse(pc.notify_log_path(self.home).exists())
+        self.assertEqual(len(self.statuses()[1]) > 0, True)       # spoken.jsonl still written
+
+    def test_paired_listen_and_speak_append_to_notify(self):
+        self.pair()
+        with mock.patch.object(srv, "_listen", return_value="(silence)"):
+            srv.listen(timeout_s=0.1)
+        srv.speak("Hello there.")
+        self.assertEqual([e["kind"] for e in self.notify_lines()], ["waiting", "speak"])
 
 
 class StoppableProc:

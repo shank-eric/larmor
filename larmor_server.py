@@ -491,8 +491,11 @@ def _record_spoken(text: str, status: str, msg_id: str | None = None) -> str | N
 def _notify_event(kind: str, msg_id: str | None = None) -> None:
     """Append {kind, session_id, project, wall, msg_id?} to ~/.larmor/notify.jsonl (kinds in
     phone_contracts.py). Append only: the phone bridge decides whether to send anything.
-    Never raises into speak() or listen()."""
+    Skipped when no phone is paired (nothing reads it then). Never raises into speak() or
+    listen()."""
     try:
+        if not pc.load_secrets(HOME).get("token_hash"):
+            return
         s = _read_session()
         pc.append_jsonl(pc.notify_log_path(HOME), pc.notify_event(
             kind, session_id=s.get("session_id"),

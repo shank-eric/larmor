@@ -193,7 +193,7 @@ def build_snapshot(app: web.Application) -> Dict[str, Any]:
     """{last: the latest spoken record (last line per id wins) or None, lines: the records
     since the user's last turn (or the latest alone), last_turn: its wall time or None,
     state}."""
-    records = pc.read_jsonl(pc.spoken_log_path(app["base"]))
+    records = pc.read_jsonl_tail(pc.spoken_log_path(app["base"]))
     last_turn = pc.last_turn_wall(app["base"])
     return {"last": pc.latest_spoken(records), "lines": pc.lines_since(records, last_turn),
             "last_turn": last_turn, "state": build_state(app)}
@@ -293,7 +293,7 @@ async def _play(conn: Any, msg_id: str) -> None:
                     await conn.send_audio(chunk)
             await conn.send(pc.S_AUDIO_END, msg_id=msg_id)
             return
-        rec = pc.last_by_id(pc.read_jsonl(pc.spoken_log_path(conn.base))).get(msg_id)
+        rec = pc.find_spoken(pc.spoken_log_path(conn.base), msg_id)
         if rec is None:
             await conn.error(pc.ERR_BAD_MESSAGE)
             return

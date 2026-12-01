@@ -11,7 +11,7 @@ volume right after release. Stopping the track is an option, not the default.
 Pairing must not depend on a Chrome certificate warning tap-through: see the
 trusted-cert note in larmor_phone.py and phone/app.js.
 
-Python 3.9 compatible. No imports of larmor_ear or larmor_server.
+No imports of larmor_ear or larmor_server.
 """
 from __future__ import annotations
 
@@ -135,10 +135,7 @@ async def handle_hello(conn: Any, msg: Dict[str, Any]) -> None:
         await conn.error(pc.ERR_BAD_TOKEN)
         return
     conn.authed = True
-    try:
-        await phone_replies.on_connect(conn)
-    except NotImplementedError:
-        pass                                          # B's snapshot is not built yet
+    await phone_replies.on_connect(conn)
 
 
 # ------------------------------------------------------------------ ear ----

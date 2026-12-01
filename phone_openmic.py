@@ -11,7 +11,7 @@ Echo: while the phone is playing a reply (Conn.play_until), or just after, the c
 passes hold=True. Frames in a hold are dropped, an open segment is closed, and nothing
 in a hold teaches the noise floor.
 
-Python 3.9 compatible. No imports of larmor_ear or larmor_server.
+No imports of larmor_ear or larmor_server.
 """
 from __future__ import annotations
 

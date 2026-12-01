@@ -1,7 +1,7 @@
 """Bridge side of push-to-talk: auth, Origin, press buffering, the /inject call.
 
-Runs under both Pythons (3.9 bridge, 3.12 Larmor). A fake ear stands in for the
-real one: a tiny aiohttp app that records /inject and /stop and answers canned bodies.
+A fake ear stands in for the real one: a tiny aiohttp app that records /inject and
+/stop and answers canned bodies.
 """
 import json
 import os

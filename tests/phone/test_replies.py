@@ -1,8 +1,7 @@
 """Bridge side of replies: snapshot on connect, pushed messages and state, the ear's sink
 relay, Play from the cache or by re-synthesis, and the page's stop, pause and away.
 
-Runs under both Pythons (3.9 bridge, 3.12 Larmor). A fake engine streams a sine wave;
-a fake ear records /stop; every Larmor file lives in a temp dir.
+A fake engine streams a sine wave; a fake ear records /stop; every Larmor file lives in a temp dir.
 """
 import asyncio
 import contextlib

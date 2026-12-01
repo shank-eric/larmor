@@ -13,17 +13,15 @@ Rules baked in by the spike:
     tap-through leaves a per-site exception: the page looks fine but the service
     worker is refused. phone/app.js registers the service worker on load and
     shows an "install the CA" banner when that fails (the "page is on a
-    trusted cert" check). Agent A: keep that check when you build pairing.
+    trusted cert" check). Keep that check in pairing.
   * Runs on Larmor's one Python (.venv-app). Whether the macOS firewall lets that
     Python take LAN connections is checked before start (app/firewall.py, and
     install.sh picks a signed python.org build when it must). Stdlib, aiohttp and
-    cryptography only, and still 3.9-compatible, which costs nothing. Never
+    cryptography only. Never
     import larmor_ear, larmor_server or anything that loads speech models.
 
-Ownership of this file: Agent A fills the WS core (auth flow, binary frames).
 The dispatch table is the seam: each handler lives in phone_input, phone_replies
-or phone_notify, so B and C should not edit this file beyond adding a table row
-if a new message type is ever needed.
+or phone_notify; this file only adds a table row when a new message type appears.
 """
 from __future__ import annotations
 
@@ -53,7 +51,7 @@ class Conn:
         self.ws = ws
         self.request = request
         self.authed = False           # set by phone_input.handle_hello
-        self.ptt: Dict[str, Any] = {}  # Agent A's per-connection press state
+        self.ptt: Dict[str, Any] = {}  # per-connection press state
         self.open_mic: Optional[Any] = None   # phone_openmic.Segmenter while hands-free is on
         self.open_press: Dict[str, Any] = {}  # the open-mic turn being recorded
         self.play_until = 0.0         # when the page finishes playing what we have sent it
@@ -90,26 +88,26 @@ async def handle_visible(conn: Conn, msg: Dict[str, Any]) -> None:
 
 # The dispatch table. One row per client message type, one owner per handler.
 DISPATCH: Dict[str, Handler] = {
-    pc.C_HELLO: phone_input.handle_hello,            # A
-    pc.C_PTT_START: phone_input.handle_ptt_start,    # A
-    pc.C_PTT_END: phone_input.handle_ptt_end,        # A
-    pc.C_PTT_CANCEL: phone_input.handle_ptt_cancel,  # A
-    pc.C_PLAY: phone_replies.handle_play,            # B
-    pc.C_STOP: phone_replies.handle_stop,            # B
-    pc.C_PAUSE: phone_replies.handle_pause,          # B
-    pc.C_AWAY: phone_replies.handle_away,            # B
-    pc.C_PUSH_SUB: phone_notify.handle_push_sub,     # C
-    pc.C_VISIBLE: handle_visible,                    # C, then B
-    pc.C_OPEN_MIC: phone_input.handle_open_mic,      # A
+    pc.C_HELLO: phone_input.handle_hello,
+    pc.C_PTT_START: phone_input.handle_ptt_start,
+    pc.C_PTT_END: phone_input.handle_ptt_end,
+    pc.C_PTT_CANCEL: phone_input.handle_ptt_cancel,
+    pc.C_PLAY: phone_replies.handle_play,
+    pc.C_STOP: phone_replies.handle_stop,
+    pc.C_PAUSE: phone_replies.handle_pause,
+    pc.C_AWAY: phone_replies.handle_away,
+    pc.C_PUSH_SUB: phone_notify.handle_push_sub,
+    pc.C_VISIBLE: handle_visible,
+    pc.C_OPEN_MIC: phone_input.handle_open_mic,
 }
 # Binary frames (PTT audio) go to phone_input.on_audio_frame.
 # On disconnect, phone_input.on_disconnect and phone_replies.on_disconnect run.
 
 
 async def ws_handler(request: web.Request) -> web.StreamResponse:
-    """The WS loop. Agent A owns the auth flow and the loop's edge cases.
+    """The WS loop.
 
-    Done means: Origin checked before the upgrade (phone_input.check_origin),
+    Origin checked before the upgrade (phone_input.check_origin),
     hello with a good token required before anything else, bad token closes the
     socket after an error message, and binary frames are ignored until a
     ptt_start has been accepted."""
@@ -139,8 +137,6 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     break
                 try:
                     await DISPATCH[msg["type"]](conn, msg)
-                except NotImplementedError:
-                    await conn.error(pc.ERR_INTERNAL)   # stub not filled in yet
                 except (ConnectionError, RuntimeError):
                     break                                 # socket closed under a handler
                 except Exception:  # noqa: BLE001  one bad message must not end the loop
@@ -171,11 +167,11 @@ def make_app(base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
     app["base"] = Path(base) if base is not None else None
     app["config"] = config if config is not None else pc.load_config(base)
     app["conns"] = set()
-    app["press_tasks"] = set()    # Agent A: finishing presses (transcripts in flight)
+    app["press_tasks"] = set()    # finishing presses (transcripts in flight)
     app.router.add_get("/", index)
     app.router.add_get("/ws", ws_handler)
-    app.router.add_get("/vapid", phone_notify.vapid_handler)    # C: the page's push key
-    app.router.add_post("/push-receipt", phone_notify.receipt_handler)   # C: shown by the phone
+    app.router.add_get("/vapid", phone_notify.vapid_handler)    # the page's push key
+    app.router.add_post("/push-receipt", phone_notify.receipt_handler)   # shown by the phone
     app.router.add_static("/", str(PHONE_DIR), show_index=False)
     app.on_startup.append(phone_replies.start)
     app.on_startup.append(phone_notify.start)
@@ -186,7 +182,7 @@ def make_app(base: Optional[Any] = None, config: Optional[Dict[str, Any]] = None
 
 def make_sink_app(lan_app: web.Application) -> web.Application:
     """The local-only app on 127.0.0.1:<sink_port>. The ear connects to /sink and
-    sends audio_start, frames, audio_end and flush; Agent B relays them to the phone."""
+    sends audio_start, frames, audio_end and flush; phone_replies relays them to the phone."""
     app = web.Application()
     app["lan_app"] = lan_app
     app.router.add_get(pc.SINK_PATH, phone_replies.sink_handler)

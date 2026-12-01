@@ -22,7 +22,7 @@ Web Push is built here with `cryptography` only, no pywebpush:
     ECDH with the subscription's p256dh key, HKDF with its auth secret, one
     4096-byte record.
 
-Python 3.9 compatible. Stdlib, aiohttp, cryptography and certifi only. No imports of
+Stdlib, aiohttp, cryptography and certifi only. No imports of
 larmor_ear or larmor_server.
 """
 from __future__ import annotations

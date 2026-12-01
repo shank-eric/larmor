@@ -1,11 +1,11 @@
 """Contracts for Larmor's phone bridge: the single source of truth.
 
-Everything the three phone agents (A: push-to-talk input, B: replies and latest
-message, C: notifications) must agree on lives here: WebSocket message names,
-the ear's /inject shape, file formats under ~/.larmor, config and path helpers.
+Everything the phone bridge, the ear and the page must agree on lives here: WebSocket
+message names, the ear's /inject shape, file formats under ~/.larmor, config and path
+helpers.
 phone/contracts.js mirrors the WebSocket part for the page. Keep them in step.
 
-No business logic. Python 3.9 compatible, standard library only, and it must
+No business logic. Standard library only, and it must
 not import larmor_ear, larmor_server or anything that loads speech models.
 Every path helper takes a base directory (default ~/.larmor) so tests can use
 a temp dir.

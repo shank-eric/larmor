@@ -7,7 +7,7 @@ to the phone, and plays a stored message on request: from the audio cache when i
 complete, else re-synthesized through the engine's /speak_stream. Also owns the page's
 pause, stop and away messages.
 
-Python 3.9 compatible. No imports of larmor_ear or larmor_server. Talks to the ear
+No imports of larmor_ear or larmor_server. Talks to the ear
 over its local HTTP port and to the engine over 127.0.0.1:8160 only.
 """
 from __future__ import annotations

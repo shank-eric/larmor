@@ -166,8 +166,9 @@ pause, and none if voice was ended with `end_voice()`.
 ## When the user steps away with their phone
 
 With a paired phone (Larmor's phone bridge), the conversation can follow him out of the room. When
-he says he's stepping away ("I'm heading downstairs, talk to me on my phone"), call
-`set_away(true)` first, then speak the one-line confirmation so it lands on the phone. Any
+he says he's stepping away ("I'm heading downstairs, talk to me on my phone"), speak the
+one-line confirmation first (it plays on the Mac), then call `set_away(true)`, which waits for
+that line to finish before it switches. Any
 walking-away phrase counts, even "I'm walking away, I'll be right back." From then on every
 `speak()` line goes to the phone. If the phone page isn't open, `speak()` says so: the line is
 saved and he gets a notification, so carry on.

@@ -68,7 +68,6 @@ import onnxruntime as ort
 import requests
 import soxr
 
-import phone_contracts
 import phone_contracts as pc
 import speaker_log
 from smart_turn import SmartTurn
@@ -105,18 +104,18 @@ def done_threshold(silent_s: float) -> float:
     return DONE_P
 
 
-def other_run_counts(other_s: float, pc, floor_s: float, judged: bool = False) -> bool:
+def other_run_counts(other_s: float, p_done, floor_s: float, judged: bool = False) -> bool:
     """Does a run of other voices (other_s long, floor_s the shortest that counts) count as a pause,
-    to end the turn on or to release a held reply? `pc`: Smart Turn's last P(done) on the user's own
+    to end the turn on or to release a held reply? `p_done`: Smart Turn's last P(done) on the user's own
     words in this run, None before it has judged. Not while it says they stop mid-sentence, short of
     MAX_OTHER_S. `judged`: the user has spoken in this segment and Smart Turn will judge the run, so
-    a run it hasn't judged yet (pc None) waits for it, also short of MAX_OTHER_S. Without user words
+    a run it hasn't judged yet (p_done None) waits for it, also short of MAX_OTHER_S. Without user words
     (TV alone, or nothing judging) it counts at the floor as before."""
     if other_s < floor_s:
         return False
     if other_s >= MAX_OTHER_S:
         return True
-    return pc >= OTHER_MID_P if pc is not None else not judged
+    return p_done >= OTHER_MID_P if p_done is not None else not judged
 
 
 TRAILING = set("""uh um umm hmm er ah and or but so the a an of to with for like because
@@ -1316,8 +1315,8 @@ def main():
     except Exception:
         pass
     audio = Audio()
-    cfg = phone_contracts.load_config(BASE)
-    phone = PhoneSink(f"ws://{phone_contracts.SINK_HOST}:{int(cfg['sink_port'])}{phone_contracts.SINK_PATH}")
+    cfg = pc.load_config(BASE)
+    phone = PhoneSink(f"ws://{pc.SINK_HOST}:{int(cfg['sink_port'])}{pc.SINK_PATH}")
     router = Router(audio, phone, BASE)
     phone.on_activity = router.phone_activity
     if not mac_audio_released(router):
@@ -1623,17 +1622,17 @@ def main():
                         heard = np.concatenate(speech)
                         if windows is not None and other_s > 0.0:
                             heard = windows.kept_audio(heard)     # judge the user's words, not the TV
-                        pc = turn.p_complete(heard)
+                        p_done = turn.p_complete(heard)
                         need = done_threshold(pause_s)
-                        done = pc >= need
+                        done = p_done >= need
                         if silent_s >= next_check:
                             next_check = silent_s + RECHECK_EVERY_S
                         if other_s >= other_next:
                             other_next = other_s + RECHECK_EVERY_S
                         if other_s > 0.0:
-                            other_pc = pc
+                            other_pc = p_done
                         log(f"pause {pause_s:.1f}s{' (other voices)' if other_s > silent_s else ''}, "
-                            f"P(done)={pc:.2f} (need {need:.2f}) -> {'checking text' if done else 'waiting'}")
+                            f"P(done)={p_done:.2f} (need {need:.2f}) -> {'checking text' if done else 'waiting'}")
                     if done:
                         if Larmor_s < MIN_SPEECH_S:
                             if held:

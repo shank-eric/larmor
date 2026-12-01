@@ -369,7 +369,7 @@ class App(rumps.App):
                 if not why and not voice_start.confirmed(session["id"]):
                     why = "Typed /larmor into %s, but voice didn't start. Check that tab." % session["name"]
                 if why:
-                    self.notify("Voice didn't start", why)
+                    self.notices.append(("Voice didn't start", why))   # refresh posts it: rumps wants the main thread
             finally:
                 self.firing = None
 

@@ -121,6 +121,22 @@ class MenuLayoutTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual((posted, app.notices), ([], [("Voice", "Voice isn't on")]))
 
+    def test_a_failed_start_is_posted_from_the_main_thread_not_the_worker(self):
+        app = self.make_app()
+        vs = larmor_menubar.voice_start
+        saved = vs.start_in
+        vs.start_in = lambda session: "iTerm isn't running"
+        self.addCleanup(lambda: setattr(vs, "start_in", saved))
+        posted = []
+        saved_note = rumps.notification
+        rumps.notification = lambda *a, **k: posted.append(a)
+        self.addCleanup(lambda: setattr(rumps, "notification", saved_note))
+        app.start_session({"id": "s1", "name": "demo"})
+        end = time.time() + 5
+        while app.firing and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual((posted, app.notices), ([], [("Voice didn't start", "iTerm isn't running")]))
+
     def test_stop_phone_bridge_is_hidden_until_the_bridge_runs(self):
         app = self.make_app()
         app.hide(app.bridge_item, True)

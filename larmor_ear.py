@@ -478,8 +478,10 @@ class Mouth:
     def _render(self, line: Line) -> np.ndarray | None:
         """Whole-sentence fallback (engines without /speak_stream)."""
         try:
+            t = time.monotonic()
             r = requests.post(f"{ENGINE}/speak", json={"text": line.text}, timeout=60)
             r.raise_for_status()
+            log(f"tts first audio {time.monotonic() - t:.3f}s: {line.text[:40]!r} (whole)")
             import io
             import wave
             with wave.open(io.BytesIO(r.content), "rb") as w:

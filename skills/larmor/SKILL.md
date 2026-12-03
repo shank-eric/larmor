@@ -38,7 +38,17 @@ On `(silence)`, call `listen()` again. Never nag.
 
 Right after `start_voice()` succeeds, write this session's ListAgents name (the "This session is
 <name>" line) to `~/.larmor/voice-session-name`. That's the name the global CLAUDE.md voice-relay
-rule tells other sessions to message. Peers only pick the rule up when they start or reload.
+rule tells other sessions to message. Peers only pick the rule up when they start or reload, so
+announce too. Speak the greeting or receipt first, then announce:
+
+- **On.** Only when voice was off before, never on a pause resume (the "I'm back" start_voice() below)
+  or a typed "voice on" after a pause. Call ListAgents, skip subagents and this session, and
+  SendMessage each peer one or two lines: "Voice is on. I'm the voice session, <name>. Relay
+  results, questions and approvals to me."
+- **Off.** When `end_voice()` returns "voice mode OFF" (not for "left ON", not for a pause), or when
+  `speak()`/`listen()` says "voice mode switched itself off", call ListAgents again (peers may
+  have started since) and SendMessage each peer, skipping subagents and this session: "Voice is
+  off. Stop relaying to <name>; reply in text."
 
 ## How to speak
 

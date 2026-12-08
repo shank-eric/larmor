@@ -30,7 +30,7 @@ An unknown command or bad arguments exit 2 with usage and no JSON.
                    ~/.claude/sessions; without one, the last voice session) and waits up to 15 s for voice
                    to come on in it. A pause left over from a dead session is cleared first (logged as
                    pause_cleared by voice_ctl_start). ok false with a reason when voice is already on,
-                   the engine isn't ready, the session is gone or busy, or iTerm can't type. Takes up to
+                   listen-only capture (meeting mode) is running, the engine isn't ready, the session is gone or busy, or iTerm can't type. Takes up to
                    about 40 s in the worst case, normally a few seconds.
   log              what was said lately, as one line:
                        {"ok": bool, "why": str, "lines": [line, ...]}
@@ -86,6 +86,8 @@ def start(session_id=None, base=None, ready=None, sessions=None, start_in=None, 
     sessions = sessions or voice_start.live_sessions
     start_in = start_in or voice_start.start_in
     confirm = confirm or voice_start.confirmed
+    if lc.listen_only_live(base or voice_start.home()):     # meeting mode: refuse, never fight over the mic
+        return lc.LISTEN_RUNNING_NOTE
     voice = voice_start.voice_state(base)
     if voice["on"]:
         who = next((s["name"] for s in sessions() if s["id"] == voice["session_id"]), "another session")

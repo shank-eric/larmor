@@ -598,6 +598,8 @@ def start_voice() -> str:
         return (f"another agent is actively in voice mode (last heard {idle}s ago). "
                 f"End voice mode there first, or if that session is gone, wait "
                 f"{int(LEASE_S)}s and try again.")
+    if lc.listen_only_live(HOME):        # meeting mode owns the engine and mic: never both at once
+        return lc.LISTEN_RUNNING_NOTE
     lc.clear_pause(HOME, "start_voice")  # asking to talk ends a pause
     try:
         st = requests.get(f"{ENGINE}/health", timeout=2).json().get("state")

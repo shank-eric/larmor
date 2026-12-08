@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -149,6 +150,22 @@ def ear_info_path(base: Optional[Any] = None) -> Path:
     return home(base) / "ear.json"
 
 
+def listen_info_path(base: Optional[Any] = None) -> Path:
+    """listen.json: {pid, started_at, stream, ...} of the listen-only process (larmor_listen.py)."""
+    return home(base) / "listen.json"
+
+
+def listen_stream_path(base: Optional[Any] = None) -> Path:
+    """The listen-only transcript stream: $LARMOR_LISTEN_STREAM, else <home>/listen-stream.jsonl."""
+    env = os.environ.get("LARMOR_LISTEN_STREAM")
+    return Path(env) if env else home(base) / "listen-stream.jsonl"
+
+
+# Shown to whoever asks for regular voice while listen-only capture (meeting mode) runs.
+LISTEN_RUNNING_NOTE = ("Listen-only capture is running (meeting mode). "
+                       "Stop it first, then ask for voice again.")
+
+
 def read_ear_port(base: Optional[Any] = None) -> Optional[int]:
     """The ear's random control port from ear.json. None when no ear is running."""
     data = read_json(ear_info_path(base))
@@ -231,13 +248,13 @@ def rotate_logs(base: Optional[Any] = None, caps: Optional[Dict[str, int]] = Non
             if rotate_log(home(base) / name, cap)]
 
 
-def ear_alive(base: Optional[Any] = None) -> bool:
-    """True when the pid in ear.json is a live process (any server's ear, not only our child).
-    A stale file from a crashed ear reads as alive: the safe direction for callers that skip."""
-    data = read_json(ear_info_path(base))
+def _pid_of(path: Any) -> Optional[int]:
+    data = read_json(path)
     pid = data.get("pid") if isinstance(data, dict) else None
-    if not isinstance(pid, int) or pid <= 0:
-        return False
+    return pid if isinstance(pid, int) and pid > 0 else None
+
+
+def _pid_exists(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -245,6 +262,30 @@ def ear_alive(base: Optional[Any] = None) -> bool:
     except OSError:                                 # EPERM: it exists
         return True
     return True
+
+
+def ear_alive(base: Optional[Any] = None) -> bool:
+    """True when the pid in ear.json is a live process (any server's ear, not only our child).
+    A stale file from a crashed ear reads as alive: the safe direction for callers that skip."""
+    pid = _pid_of(ear_info_path(base))
+    return pid is not None and _pid_exists(pid)
+
+
+def _command_of(pid: int) -> str:
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
+                             timeout=5)
+        return (out.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def listen_only_live(base: Optional[Any] = None) -> bool:
+    """True when listen.json's pid is a live larmor_listen process. A dead pid (a crashed listen-only
+    process) or one reused by an unrelated process reads as not live, so a stale file never locks
+    regular voice out."""
+    pid = _pid_of(listen_info_path(base))
+    return pid is not None and _pid_exists(pid) and "larmor_listen" in _command_of(pid)
 
 
 def read_jsonl(path: Any) -> List[Dict[str, Any]]:

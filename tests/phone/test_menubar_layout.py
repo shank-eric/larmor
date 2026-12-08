@@ -41,6 +41,7 @@ class MenuLayoutTests(unittest.TestCase):
         self.assertEqual(titles, [
             "Starting engine…",
             "---", "Start voice in last session", "Start voice", "Pause voice", "Stop voice", "Stop engine",
+            "---", "Start listen-only", "Stop listen-only",
             "---", "Send feedback…", "Open engine log",
             "---", "Quit Larmor",
         ])

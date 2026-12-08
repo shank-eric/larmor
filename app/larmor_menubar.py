@@ -19,6 +19,7 @@ from pathlib import Path
 import rumps
 
 import voice_start
+import listen_menu
 import larmor_common as lc   # after voice_start: it puts the repo root on sys.path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -138,8 +139,10 @@ class App(rumps.App):
         self.stop_voice = rumps.MenuItem("Stop voice", callback=self.on_stop_voice)
         self.stopping = False                      # a Stop voice is in flight (it waits up to 3 s off this thread)
         self.notices = []                          # (title, why) from worker threads, posted by refresh on the main thread
+        self.listen = listen_menu.ListenRows(self.notices, self.log)   # listen-only rows (fork-owned)
         self.menu = [self.status,                                  # what Larmor is doing
                      None, self.resume, self.start_voice, self.pause, self.stop_voice, self.toggle,   # voice
+                     None, *self.listen.rows,                  # listen-only
                      None, rumps.MenuItem("Send feedback…", callback=self.on_feedback),   # support
                      rumps.MenuItem("Open engine log", callback=self.on_log),
                      None, rumps.MenuItem("Quit Larmor", callback=self.on_quit)]
@@ -168,6 +171,7 @@ class App(rumps.App):
         items = voice_start.voice_items(voice)
         self.pause.title = items["pause_title"]
         self.draw_voice_items(items)
+        listening = self.listen.draw(voice["on"])
         if voice["on"]:
             self.resume_row = None                 # its row is up to 4 s old: voice may have just come on
         self.toggle.title = "Stop engine" if self.engine.wanted else "Start engine"
@@ -175,6 +179,9 @@ class App(rumps.App):
         self.refresh_start_voice(ready)
         self.tick_pending(ready)
         self.draw_resume()
+        if listening:                              # the capture owns engine and mic: nothing to start
+            self.hide(self.start_voice, True)
+            self.hide(self.resume, True)
         just_ready = ready and self.was_ready is False  # only after we watched it get ready
         self.was_ready = ready                         # before notifying: a failure must not repeat
         if just_ready:

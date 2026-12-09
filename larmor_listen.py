@@ -12,6 +12,9 @@ voice mode is untouched. Format and rules: LISTEN_ONLY.md.
 Audio comes from a frame source (`frames()` yields Frame(ch, pts_ms, pcm)):
   HelperSource  runs the capture helper and reads its stdout framing (below). Card B's Swift binary.
   FileSource    a recorded two-channel 16 kHz WAV (`--sample`), for tests and dry runs.
+  MicSource     (`--mic-only`) the Mac mic alone, channel "eric" only: the ear's own capture helper
+                (native/larmor_audio, same default input device), resampled to 16 kHz. No second channel, no
+                capture helper of card B, so roomboard can be exercised with just a microphone.
 
 Helper framing on stdout, little-endian, repeated:  u8 channel | u32 pts_ms | u32 nbytes | int16 mono
 16 kHz pcm. pts_ms is milliseconds since the helper started (there may be no frames while the app is
@@ -78,6 +81,10 @@ NOTICES = {                       # helper exit codes that restarting cannot fix
     4: "Microphone permission is missing. Allow it in System Settings > Privacy & Security, "
        "then start listen-only again.",
 }
+
+
+MIC_FAILED = ("The microphone didn't start. Allow Microphone for Larmor in System Settings > Privacy & "
+              "Security, then start listen-only again (details in listen.log).")
 
 
 def log(*a):
@@ -500,6 +507,92 @@ class FileSource:
             self.stopping.wait()
 
 
+AUDIO_BIN = os.getenv("LARMOR_AUDIO_BIN", str(HERE / "native" / "larmor_audio"))   # the ear's mic helper
+MIC_START_S = 10.0                # how long the mic helper gets to announce its format
+MIC_READ_BYTES = 4096
+
+
+class MicSource:
+    """The Mac mic alone as the audio: channel "eric" only, 16 kHz int16 mono. It runs the ear's capture
+    helper (`larmor_audio`, the same default input device and format line as the ear: stdout is int16 mono
+    PCM at the rate its "FORMAT sr=N" stderr line names) and resamples to 16 kHz. pts_ms counts the samples
+    delivered, so it runs from 0 at the first audio. No restart: a helper that never starts, or exits with
+    an error by itself, sets `fatal` and ends the stream (an exit 0 is a clean end). `cmd` is an argv list (tests pass a fake mic)."""
+
+    def __init__(self, cmd=None, popen=subprocess.Popen, start_s: float = MIC_START_S):
+        self.cmd, self.popen, self.start_s = cmd or [AUDIO_BIN], popen, start_s
+        self.fatal: Optional[str] = None
+        self.format: Optional[str] = None
+        self.rate: Optional[int] = None
+        self.proc = None
+        self.stopping = threading.Event()
+        self._announced = threading.Event()
+
+    def close(self) -> None:
+        self.stopping.set()
+        p = self.proc
+        if p is not None and p.poll() is None:
+            p.terminate()
+
+    def _drain(self, stream) -> None:
+        for raw in iter(stream.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            m = re.match(r"FORMAT sr=(\d+)", line)
+            if m:
+                self.format, self.rate = line, int(m.group(1))
+                self._announced.set()
+            log("mic:", line)
+        self._announced.set()                       # it exited before announcing: don't wait out the timeout
+
+    def frames(self) -> Iterator[Frame]:
+        self.proc = self.popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, bufsize=0)
+        drain = threading.Thread(target=self._drain, args=(self.proc.stderr,), daemon=True)
+        drain.start()
+        try:
+            if self.stopping.is_set():              # close() landed before self.proc was set: it had no helper to end
+                return
+            self._announced.wait(self.start_s)
+            if not self.rate:
+                if not self.stopping.is_set():
+                    self.fatal = MIC_FAILED
+                return
+            rs = None
+            if self.rate != SR:
+                import soxr
+                rs = soxr.ResampleStream(self.rate, SR, 1, dtype="int16")
+            done, spare = 0, b""
+            while True:
+                try:
+                    b = spare + self.proc.stdout.read(MIC_READ_BYTES)
+                except (OSError, ValueError):       # closed under us
+                    break
+                if len(b) == len(spare) or self.stopping.is_set():
+                    break
+                spare = b[len(b) // 2 * 2:]
+                x = np.frombuffer(b[:len(b) // 2 * 2], dtype="<i2")
+                if rs is not None:
+                    x = rs.resample_chunk(x)
+                if len(x):
+                    yield Frame(CH_ERIC, done * 1000 // SR, x.astype("<i2").tobytes())
+                    done += len(x)
+            if not self.stopping.is_set():
+                try:
+                    code = self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    code = None
+                if code != 0:                       # 0 = the helper ended by itself: a clean end, like HelperSource
+                    self.fatal = "The microphone stopped (exit %s). See listen.log." % code
+        finally:
+            self.close()
+            drain.join(2)
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    stream.close()
+                except (OSError, ValueError, AttributeError):
+                    pass
+
+
 # ------------------------------------------------------------------ main ----
 def update_info(base, **fields) -> None:
     """Merge fields into listen.json (the marker regular voice refuses on while this pid lives)."""
@@ -518,13 +611,17 @@ def main(argv=None) -> int:
     ap.add_argument("--app", action="append", default=[], help="bundle id of an app to capture (repeatable)")
     ap.add_argument("--sample", help="a recorded two-channel 16 kHz WAV instead of the capture helper")
     ap.add_argument("--hold", action="store_true", help="with --sample: stay up after the file ends")
+    ap.add_argument("--mic-only", action="store_true",
+                    help="capture the Mac mic alone (channel eric only) with the ear's mic helper, no capture helper")
     args = ap.parse_args(argv)
     base = lc.home()
     out = Path(args.out).expanduser().resolve() if args.out else lc.listen_stream_path(base)
     writer = StreamWriter(out)
-    update_info(base, stream=str(out))
+    update_info(base, stream=str(out), **({"mode": "mic-only"} if args.mic_only else {}))
     if args.sample:
         source = FileSource(args.sample, hold=args.hold)
+    elif args.mic_only:
+        source = MicSource()
     else:
         cmd = [HELPER_BIN, "--rate", str(SR)]
         for app in args.app:

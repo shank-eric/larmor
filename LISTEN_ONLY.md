@@ -9,18 +9,33 @@ it. Where they differ, adopt roomboard's and change `StreamWriter` in `larmor_li
 
 ## Run it
 
-    .venv-app/bin/python app/listen_ctl.py start [--out PATH] [--app BUNDLE_ID]...
+    .venv-app/bin/python app/listen_ctl.py start [--out PATH] [--app BUNDLE_ID]... [--mic-only]
     .venv-app/bin/python app/listen_ctl.py status
     .venv-app/bin/python app/listen_ctl.py stop
 
-Each prints one JSON line (`ok`, `why`, `listening`, `pid`, `started_at`, `stream`, `last_utterance_t`)
+Each prints one JSON line (`ok`, `why`, `listening`, `pid`, `started_at`, `stream`, `last_utterance_t`, plus `mode` for a mic-only run)
 and exits 1 on a refusal. Off by default. Use headphones: the mic channel is plain capture with no echo
 canceller, so speaker bleed lands in the `eric` channel.
+
+## Mic-only mode
+
+`start --mic-only` listens to the Mac mic alone: only `ch: "eric"` lines, no meeting-app audio, no capture
+helper (`native/larmor_listen`, card B) needed. It is for rehearsing against roomboard solo. The stream format
+is unchanged (v1, above); `status` adds `"mode": "mic-only"` (meeting mode has no `mode` key). `--app` is ignored.
+
+The mic comes from `larmor_listen.py --mic-only` (`MicSource`), which runs the ear's own capture helper,
+`native/larmor_audio` (override: `LARMOR_AUDIO_BIN`), on the default input device, and resamples its PCM to
+16 kHz. So the first run may raise the macOS Microphone prompt, and while it runs the helper's voice-processing
+unit lowers other apps' mic level (the same reason regular voice yields to a call): use mic-only for
+rehearsal, not during a real call. If the mic helper never announces its format or exits on its own, the
+process ends with the notice "The microphone didn't start..." in `why` (and `listen.log`), writing no stream
+lines. Every `start` guard still applies: refused while voice is on or listen-only is already live, engine
+not ready, stale pause cleared first. Regular voice is refused while it runs, as in meeting mode.
 
 ## Regular voice and listen-only never run together
 
 - `start` is refused while voice is on, while another listen-only process is live, when the engine isn't
-  ready, or when the capture helper (`native/larmor_listen`, card B) isn't built. It clears a pause file left
+  ready, or (meeting mode, not `--mic-only`) when the capture helper (`native/larmor_listen`, card B) isn't built. It clears a pause file left
   by a dead voice session first (the engine would unload Parakeet 10 minutes in).
 - Regular voice is refused while `~/.larmor/listen.json` holds a live pid: `larmor_server.start_voice`
   returns "Listen-only capture is running (meeting mode). Stop it first, then ask for voice again." and
@@ -39,8 +54,9 @@ terminates the helper, writes no `end` line and leaves `listen.json` for `stop` 
 resolved to an absolute path (`~` expanded) by both `listen_ctl` and the process, so `listen.json` names the
 same file from any cwd.
 
-Audio comes from a frame source. `HelperSource` runs the capture helper; `FileSource` replays a recorded
-two-channel 16 kHz WAV (`larmor_listen.py --sample FILE [--hold]`).
+Audio comes from a frame source. `HelperSource` runs the capture helper; `MicSource` is the Mac mic alone
+(`--mic-only`, above); `FileSource` replays a recorded two-channel 16 kHz WAV
+(`larmor_listen.py --sample FILE [--hold]`).
 
 ### Helper contract (card B builds it)
 

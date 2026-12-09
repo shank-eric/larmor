@@ -17,10 +17,11 @@ Audio comes from a frame source (`frames()` yields Frame(ch, pts_ms, pcm)):
                 capture helper of card B, so roomboard can be exercised with just a microphone.
 
 Helper framing on stdout, little-endian, repeated:  u8 channel | u32 pts_ms | u32 nbytes | int16 mono
-16 kHz pcm. pts_ms is milliseconds since the helper started (there may be no frames while the app is
+16 kHz pcm. pts_ms is milliseconds since the helper's first buffer of either channel (there may be no frames while the app is
 silent, so time cannot be recovered from sample counts). Stderr: a "FORMAT sr=16000 ch=2" line, then
 log lines. Exit codes: 0 clean stop, 2 Screen Recording permission missing, 3 the app isn't running,
-4 Microphone permission missing, anything else = stream error (restarted with backoff).
+4 Microphone permission missing (the user ending the share from the macOS screen-sharing indicator is also a
+clean 0, never restarted), anything else = stream error (restarted with backoff).
 """
 from __future__ import annotations
 

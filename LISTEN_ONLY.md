@@ -20,7 +20,7 @@ canceller, so speaker bleed lands in the `eric` channel.
 ## Mic-only mode
 
 `start --mic-only` listens to the Mac mic alone: only `ch: "eric"` lines, no meeting-app audio, no capture
-helper (`native/larmor_listen`, card B) needed. It is for rehearsing against roomboard solo. The stream format
+helper (`native/larmor_listen`) needed. It is for rehearsing against roomboard solo. The stream format
 is unchanged (v1, above); `status` adds `"mode": "mic-only"` (meeting mode has no `mode` key). `--app` is ignored.
 
 The mic comes from `larmor_listen.py --mic-only` (`MicSource`), which runs the ear's own capture helper,
@@ -35,7 +35,7 @@ not ready, stale pause cleared first. Regular voice is refused while it runs, as
 ## Regular voice and listen-only never run together
 
 - `start` is refused while voice is on, while another listen-only process is live, when the engine isn't
-  ready, or (meeting mode, not `--mic-only`) when the capture helper (`native/larmor_listen`, card B) isn't built. It clears a pause file left
+  ready, or (meeting mode, not `--mic-only`) when the capture helper (`native/larmor_listen`) isn't built. It clears a pause file left
   by a dead voice session first (the engine would unload Parakeet 10 minutes in).
 - Regular voice is refused while `~/.larmor/listen.json` holds a live pid: `larmor_server.start_voice`
   returns "Listen-only capture is running (meeting mode). Stop it first, then ask for voice again." and
@@ -58,13 +58,39 @@ Audio comes from a frame source. `HelperSource` runs the capture helper; `MicSou
 (`--mic-only`, above); `FileSource` replays a recorded two-channel 16 kHz WAV
 (`larmor_listen.py --sample FILE [--hold]`).
 
-### Helper contract (card B builds it)
+### Helper contract (`native/larmor_listen`)
 
 Stdout, little-endian, repeated: `u8 channel` (0 = mic "eric", 1 = app "others") | `u32 pts_ms` (ms since
-the helper started) | `u32 nbytes` | int16 mono 16 kHz pcm. Stderr: `FORMAT sr=16000 ch=2`, then log lines.
-Exit codes: 0 clean stop, 2 Screen & System Audio Recording permission missing, 3 the app isn't running,
+the helper's first buffer of either channel) | `u32 nbytes` | int16 mono 16 kHz pcm. Stderr: `FORMAT sr=16000 ch=2`, then log lines.
+Exit codes: 0 clean stop (SIGTERM, or the user ending the share from the macOS screen-sharing indicator: SCK's
+userStopped, mapped to 0 so it is not restarted), 2 Screen & System Audio Recording permission missing, 3 the app isn't running,
 4 Microphone permission missing, anything else is a stream error (restarted with backoff). After a
 restart `t` keeps pace with the wall clock (the outage shows as a gap, which also closes an open utterance).
+
+`native/larmor_listen.swift` is one ScreenCaptureKit stream: the app's audio (`capturesAudio`, our own
+process excluded) and the microphone (`captureMicrophone`, macOS 15+), so both channels share one clock. The
+mic is plain capture, not VoiceProcessingIO (that would duck Teams' view of your mic). Args: `--app BUNDLE_ID`
+(repeatable; default `com.microsoft.teams2`; a helper process whose id starts with `<id>.` counts too),
+`--rate`, `--synthetic`, `--help`. SCK needs a display, so video is cut to 2x2 at 1 fps and dropped. Order
+of checks: app running (else exit 3, no prompt) -> Screen & System Audio Recording (raises the prompt once,
+then exit 2: allow it and start again) -> Microphone (exit 4 if refused) -> stream.
+
+Build (in `native/`, the binary is committed like `larmor_audio`; rebuilding changes its signature, so macOS
+may ask for the grants again):
+
+    swiftc -O larmor_listen.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
+        -Xlinker larmor_listen_Info.plist -o larmor_listen
+
+The embedded Info.plist (`native/larmor_listen_Info.plist`) carries the microphone usage text a bare
+command-line tool needs to be asked for the mic.
+
+`larmor_listen --synthetic` writes a fixed two-channel sample (the same tone bursts as
+`tests/phone/fake_listen_helper.py`) in the framing above and exits 0, before touching ScreenCaptureKit,
+AVFoundation capture, any permission call or the mic, so it never raises a privacy prompt. The tests feed
+it through `HelperSource` and expect the exact stream lines. First run on a real Mac is still to do:
+whichever process macOS holds responsible for the helper (the binary itself, or the app that launched
+`listen_ctl`) gets the Screen & System Audio Recording and Microphone prompts, and whether Teams' audio
+comes from the main app or its helper processes is unverified (`listen.log` names what was captured).
 
 ### Utterances
 

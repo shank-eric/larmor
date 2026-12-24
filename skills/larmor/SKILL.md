@@ -78,8 +78,7 @@ a line or two.
 Tables and lists: mid-turn text doesn't reliably show in voice mode and a markdown file in TextEdit
 "looks terrible". Write a small dark-mode-aware HTML page with a plain table in the session
 scratchpad only, `open` it, and speak one line. Never put these pages anywhere that lasts. Eric
-wants them cleaned up, not "living forever". (A mod pane exists at
-`~/Configuration/claude/mods/voice-pane` but is off, since loading it needs a restart.)
+wants them cleaned up, not "living forever".
 
 ## Working while talking
 
